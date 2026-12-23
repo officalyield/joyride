@@ -257,6 +257,73 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         pressAt(x, y)
     }
 
+    /**
+     * Glide Joy along a real screen-pixel polyline `[x0,y0,x1,y1,...]` over [durationMs] at the same
+     * constant path speed as the injected touch, so a drag / drawing stroke visibly tracks the finger.
+     * Main thread only.
+     */
+    fun trace(points: FloatArray, durationMs: Long) {
+        if (!available || width == 0 || height == 0) return
+        val n = points.size / 2
+        if (n < 1) return
+        dismissGreeting()
+        cancelPendingPress()
+        revealCursor()
+        cancelGlide()
+        if (currentX.isNaN() || currentY.isNaN()) parkAtRest()
+        if (n == 1) {
+            applyPosition(points[0], points[1])
+            return
+        }
+        val cumulative = FloatArray(n)
+        for (i in 1 until n) {
+            val dx = points[2 * i] - points[2 * (i - 1)]
+            val dy = points[2 * i + 1] - points[2 * (i - 1) + 1]
+            cumulative[i] = cumulative[i - 1] + hypot(dx, dy)
+        }
+        val total = cumulative[n - 1]
+        if (total < 0.5f) {
+            applyPosition(points[2 * (n - 1)], points[2 * (n - 1) + 1])
+            return
+        }
+        val endX = points[2 * (n - 1)]
+        val endY = points[2 * (n - 1) + 1]
+        val sx = flipX(endX)
+        val sy = flipY(endY)
+        cursor.animate().cancel()
+        cursor.scaleX = sx
+        cursor.scaleY = sy
+        val duration = durationMs.coerceAtLeast(1L)
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            interpolator = LinearInterpolator()
+            addUpdateListener { anim ->
+                val target = anim.animatedFraction * total
+                var i = 1
+                while (i < n - 1 && cumulative[i] < target) i++
+                val segStart = cumulative[i - 1]
+                val segLen = cumulative[i] - segStart
+                val f = if (segLen < 0.0001f) 1f else ((target - segStart) / segLen).coerceIn(0f, 1f)
+                val ax = points[2 * (i - 1)]
+                val ay = points[2 * (i - 1) + 1]
+                val bx = points[2 * i]
+                val by = points[2 * i + 1]
+                applyPosition(ax + (bx - ax) * f, ay + (by - ay) * f)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (glide === animation) {
+                        glide = null
+                        applyPosition(endX, endY)
+                    }
+                }
+            })
+            start()
+        }
+        glide = animator
+        if (rocking.isStarted) idle.move(rocking.currentPlayTime, duration)
+    }
+
     private fun cancelPendingPress() {
         pendingPress?.let(main::removeCallbacks)
         pendingPress = null

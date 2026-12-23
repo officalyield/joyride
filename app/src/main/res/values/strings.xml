@@ -57,4 +57,6 @@
     <string name="ax_overlay_show">Show AX screen map</string>
     <string name="ax_overlay_hide">Hide AX screen map</string>
     <string name="session_notification_detail">Tap to end the Gemini Live session</string>
+    <string name="joyride_ime_name">Joyride 키보드</string>
+    <string name="joyride_ime_label">Joyride 키보드 (도구 입력 전용)</string>
 </resources>

@@ -1,0 +1,6 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android">
+    <subtype
+        android:label="@string/joyride_ime_name"
+        android:imeSubtypeLocale="ko_KR"
+        android:imeSubtypeMode="keyboard"/>
+</input-method>

@@ -44,5 +44,10 @@
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>
         </service>
+        <service android:name=".JoyrideIme" android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true" android:label="@string/joyride_ime_label">
+            <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/joyride_ime"/>
+        </service>
     </application>
 </manifest>

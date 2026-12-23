@@ -83,6 +83,12 @@ object StallGuard {
         return "▶ $name" + if (arg.isEmpty()) "" else "($arg)"
     }
 
+    /** Per-step batch badge (logcat only), e.g. `▶ [2/5] draw_strokes`. */
+    fun batchStepBadge(index: Int, total: Int, name: String, args: JSONObject): String {
+        val arg = summarizeArgs(name, args)
+        return "▶ [$index/$total] $name" + if (arg.isEmpty()) "" else "($arg)"
+    }
+
     /** Visible error badge shown when a tool actually ran but failed / was blocked. */
     fun errorBadge(message: String?): String {
         val clean = message?.replace(Regex("\\s+"), " ")?.trim().orEmpty().ifEmpty { "실행 실패" }
@@ -140,6 +146,28 @@ object StallGuard {
         }
         GeminiLiveTools.WAIT_MS -> GeminiLiveTools.intArg(args, "ms", 300, 0, 2000).toString() + "ms"
         GeminiLiveTools.DRAW_INK -> args.optString("text", "").trim().let { if (it.isEmpty()) "" else quote(it, 20) }
+        GeminiLiveTools.DOUBLE_TAP -> {
+            val x = GeminiLiveTools.coord(args, "x")
+            val y = GeminiLiveTools.coord(args, "y")
+            if (x.isNaN() || y.isNaN()) "" else "x=${num(x)}, y=${num(y)}"
+        }
+        GeminiLiveTools.DRAG -> {
+            val x1 = GeminiLiveTools.coord(args, "x1")
+            val y1 = GeminiLiveTools.coord(args, "y1")
+            val x2 = GeminiLiveTools.coord(args, "x2")
+            val y2 = GeminiLiveTools.coord(args, "y2")
+            if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) ""
+            else "${num(x1)},${num(y1)}→${num(x2)},${num(y2)}"
+        }
+        GeminiLiveTools.PINCH -> {
+            val cx = GeminiLiveTools.coord(args, "cx")
+            val cy = GeminiLiveTools.coord(args, "cy")
+            if (cx.isNaN() || cy.isNaN()) "" else "x=${num(cx)}, y=${num(cy)}"
+        }
+        GeminiLiveTools.DRAW_STROKES -> args.optJSONArray("strokes")?.let { it.length().toString() + " strokes" }.orEmpty()
+        GeminiLiveTools.EDITOR_ACTION -> args.optString("action", "").trim().lowercase(Locale.ROOT)
+        GeminiLiveTools.PRESS_KEY -> quote(args.optString("key", ""), 20)
+        GeminiLiveTools.BATCH -> args.optJSONArray("steps")?.let { it.length().toString() + " steps" }.orEmpty()
         else -> ""
     }
 }

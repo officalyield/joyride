@@ -78,7 +78,7 @@ object SafetyGate {
                     GateDecision(RiskAction.REQUIRE_CONFIRM, "파괴적/결제 동작은 사용자 확인이 필요합니다", label)
                 } else GateDecision(RiskAction.ALLOW)
             }
-            GeminiLiveTools.TAP_XY, GeminiLiveTools.LONG_PRESS -> {
+            GeminiLiveTools.TAP_XY, GeminiLiveTools.LONG_PRESS, GeminiLiveTools.DOUBLE_TAP -> {
                 if (snapshot == null) return GateDecision(RiskAction.ALLOW)
                 val x = GeminiLiveTools.coord(args, "x")
                 val y = GeminiLiveTools.coord(args, "y")
@@ -90,8 +90,60 @@ object SafetyGate {
                     GateDecision(RiskAction.REQUIRE_CONFIRM, "파괴적/결제 동작은 사용자 확인이 필요합니다", label)
                 } else GateDecision(RiskAction.ALLOW)
             }
+            GeminiLiveTools.DRAG -> classifyDrag(args, snapshot)
+            GeminiLiveTools.PRESS_KEY -> classifyPressKey(args, snapshot)
+            GeminiLiveTools.EDITOR_ACTION -> classifyEditorAction(args, snapshot)
+            GeminiLiveTools.BATCH -> classifyBatch(args, snapshot)
             else -> GateDecision(RiskAction.ALLOW)
         }
+    }
+
+    private fun focusedEditable(snapshot: AxSnapshot?): AxNode? =
+        snapshot?.nodes?.firstOrNull { it.editable && it.focused }
+
+    /** Drag that starts on a risky node (e.g. a "결제하기" slider) still requires physical confirmation. */
+    private fun classifyDrag(args: org.json.JSONObject, snapshot: AxSnapshot?): GateDecision {
+        if (snapshot == null) return GateDecision(RiskAction.ALLOW)
+        val x1 = GeminiLiveTools.coord(args, "x1")
+        val y1 = GeminiLiveTools.coord(args, "y1")
+        if (x1.isNaN() || y1.isNaN()) return GateDecision(RiskAction.ALLOW)
+        val px = CoordinateMapper.toPixels(x1, y1, snapshot.screenWidth, snapshot.screenHeight)
+        val label = riskLabel(snapshot.nodeAt(px[0], px[1])?.label)
+        return if (label != null) {
+            GateDecision(RiskAction.REQUIRE_CONFIRM, "파괴적/결제 동작은 사용자 확인이 필요합니다", label)
+        } else GateDecision(RiskAction.ALLOW)
+    }
+
+    private fun classifyEditorAction(args: org.json.JSONObject, snapshot: AxSnapshot?): GateDecision {
+        val action = args.optString("action", "").trim().lowercase(Locale.ROOT)
+        val guarded = setOf("select_all", "copy", "cut", "paste", "clear", "move_cursor")
+        if (action !in guarded) return GateDecision(RiskAction.ALLOW)
+        val focused = focusedEditable(snapshot)
+        return if (focused != null && isSensitiveNode(focused)) {
+            GateDecision(RiskAction.BLOCK, "비밀번호·PIN·인증번호·카드 정보 입력란에서는 편집 동작을 실행할 수 없습니다. 사용자가 직접 입력해야 합니다.")
+        } else GateDecision(RiskAction.ALLOW)
+    }
+
+    private fun classifyPressKey(args: org.json.JSONObject, snapshot: AxSnapshot?): GateDecision {
+        val combo = KeyComboParser.parse(args.optString("key", "")) ?: return GateDecision(RiskAction.ALLOW)
+        val focused = focusedEditable(snapshot) ?: return GateDecision(RiskAction.ALLOW)
+        if (!isSensitiveNode(focused)) return GateDecision(RiskAction.ALLOW)
+        val navigation = setOf("enter", "escape", "back", "tab", "up", "down", "left", "right", "home", "end", "backspace", "delete", "page_up", "page_down")
+        val typesText = combo.key.length == 1 || combo.key == "space" || combo.ctrl
+        return if (typesText && combo.key !in navigation) {
+            GateDecision(RiskAction.BLOCK, "비밀번호·PIN·인증번호·카드 정보 입력란에는 키 입력을 대신 보낼 수 없습니다. 사용자가 직접 입력해야 합니다.")
+        } else GateDecision(RiskAction.ALLOW)
+    }
+
+    /** Static view of a batch: invalid/nested plans are blocked; any risky step keeps its decision. */
+    private fun classifyBatch(args: org.json.JSONObject, snapshot: AxSnapshot?): GateDecision {
+        val parsed = BatchSteps.parse(args)
+        if (parsed.error != null) return GateDecision(RiskAction.BLOCK, parsed.error)
+        for (step in parsed.steps) {
+            val decision = classify(step.tool, step.args, snapshot)
+            if (decision.action != RiskAction.ALLOW) return decision
+        }
+        return GateDecision(RiskAction.ALLOW)
     }
 
     private fun classifyTypeText(args: org.json.JSONObject, snapshot: AxSnapshot?): GateDecision {

@@ -522,13 +522,10 @@ internal class OpenRouterFallbackSession(
 
     private fun buildSystemPrompt(): String {
         val base = GeminiLiveSystemPrompt.forUser(settings.customPrompt)
-        return base + "\n\nOPENROUTER FREE FALLBACK\n" +
-            "You run through an OpenRouter :free model. Native function tools are declared. " +
-            "When the user asks for an action, return the tool call in this same message — never a plain-text " +
-            "promise like '지금 바로 할게요' or '조금만 기다려 주세요' with no tool call. " +
-            "If native tool calling is not possible, reply with ONLY one compact JSON object and nothing else: " +
-            "{\"tool\":\"name\",\"arguments\":{...}}. After each action you receive a fresh screen JPEG and " +
-            "compact #N Accessibility UI tree. Speak very briefly."
+        return base + "\n\nOPENROUTER :free\n" +
+            "Same Joy via an OpenRouter :free model with native function tools. Return the tool call in this same message — " +
+            "never a text-only promise like '지금 바로 할게요'. If native calls fail, reply ONLY: {\"tool\":\"name\",\"arguments\":{...}}. " +
+            "Each round carries a fresh JPEG + compact #N tree. Speak ≤1 short sentence."
     }
 
     private fun stallNudgeText(snap: AxSnapshot?): String {

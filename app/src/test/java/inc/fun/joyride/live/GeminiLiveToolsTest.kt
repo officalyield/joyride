@@ -11,15 +11,18 @@ class GeminiLiveToolsTest {
     private val declarations = GeminiLiveTools.declarations()
     private fun tool(name: String) = declarations.first { it.getString("name") == name }
 
-    @Test fun declaresAllThirteenToolsAsInteractionsFunctions() {
-        assertEquals(13, declarations.size)
+    @Test fun declaresAllTwentyToolsAsInteractionsFunctions() {
+        assertEquals(20, declarations.size)
         assertEquals(
             listOf(
-                "tap_element", "tap_xy", "long_press", "swipe", "scroll", "press_global", "open_app", "type_text",
-                "point_at", "draw_ink", "clear_ink", "refresh_screen", "wait_ms",
+                "tap_element", "tap_xy", "double_tap", "long_press", "drag", "swipe", "pinch", "scroll",
+                "press_global", "press_key", "open_app", "type_text", "editor_action", "point_at", "draw_ink",
+                "draw_strokes", "clear_ink", "refresh_screen", "wait_ms", "batch",
             ),
             declarations.map { it.getString("name") },
         )
+        assertEquals(declarations.map { it.getString("name") }, GeminiLiveTools.NAMES)
+        assertEquals(GeminiLiveTools.NAMES.size, GeminiLiveTools.NAMES.toSet().size)
         for (tool in declarations) {
             assertEquals("function", tool.getString("type"))
             assertTrue(tool.getString("description").isNotBlank())
@@ -62,6 +65,52 @@ class GeminiLiveToolsTest {
         assertEquals("number", item.getJSONObject("properties").getJSONObject("x").getString("type"))
         assertEquals("number", item.getJSONObject("properties").getJSONObject("y").getString("type"))
         assertEquals(listOf("ms"), required("wait_ms"))
+        // v7 schemas
+        assertEquals(listOf("x", "y"), required("double_tap"))
+        assertEquals("integer", type("double_tap", "interval_ms"))
+        assertEquals("integer", type("long_press", "duration_ms"))
+        assertEquals(350.0, params("long_press").getJSONObject("properties").getJSONObject("duration_ms").getDouble("minimum"), 0.0)
+        assertEquals(3000.0, params("long_press").getJSONObject("properties").getJSONObject("duration_ms").getDouble("maximum"), 0.0)
+        assertEquals(listOf("x1", "y1", "x2", "y2"), required("drag"))
+        assertEquals("integer", type("drag", "duration_ms"))
+        assertEquals("integer", type("drag", "hold_ms"))
+        assertEquals(listOf("cx", "cy", "start_distance", "end_distance"), required("pinch"))
+        for (prop in listOf("rotate_deg", "pan_dx", "pan_dy")) assertEquals("number", type("pinch", prop))
+        assertEquals("integer", type("pinch", "duration_ms"))
+        assertEquals(listOf("key"), required("press_key"))
+        assertEquals("integer", type("press_key", "repeat"))
+        // type_text mode enum + press_enter
+        val typeProps = params("type_text").getJSONObject("properties")
+        val modeEnum = typeProps.getJSONObject("mode").getJSONArray("enum").let { e -> (0 until e.length()).map { e.getString(it) } }
+        assertEquals(listOf("paste", "replace", "append"), modeEnum)
+        assertEquals("boolean", typeProps.getJSONObject("press_enter").getString("type"))
+        // editor_action enum + cursor indices
+        val editorProps = params("editor_action").getJSONObject("properties")
+        val editorEnum = editorProps.getJSONObject("action").getJSONArray("enum").let { e -> (0 until e.length()).map { e.getString(it) } }
+        assertEquals(listOf("select_all", "copy", "paste", "cut", "undo", "redo", "enter", "clear", "move_cursor"), editorEnum)
+        assertEquals("integer", type("editor_action", "start"))
+        assertEquals("integer", type("editor_action", "end"))
+        // draw_strokes: strokes[] -> points[][] -> number
+        val strokesProp = params("draw_strokes").getJSONObject("properties").getJSONObject("strokes")
+        assertEquals("array", strokesProp.getString("type"))
+        val strokeItem = strokesProp.getJSONObject("items")
+        assertEquals("object", strokeItem.getString("type"))
+        val pointsProp = strokeItem.getJSONObject("properties").getJSONObject("points")
+        assertEquals("array", pointsProp.getString("type"))
+        assertEquals("array", pointsProp.getJSONObject("items").getString("type"))
+        assertEquals("number", pointsProp.getJSONObject("items").getJSONObject("items").getString("type"))
+        assertEquals("integer", strokeItem.getJSONObject("properties").getJSONObject("duration_ms").getString("type"))
+        assertEquals("integer", strokeItem.getJSONObject("properties").getJSONObject("hold_ms").getString("type"))
+        assertEquals(listOf("strokes"), required("draw_strokes"))
+        // batch: steps[] -> {tool, args}
+        val batchProp = params("batch").getJSONObject("properties").getJSONObject("steps")
+        assertEquals("array", batchProp.getString("type"))
+        val stepItem = batchProp.getJSONObject("items")
+        assertEquals("object", stepItem.getString("type"))
+        assertEquals("string", stepItem.getJSONObject("properties").getJSONObject("tool").getString("type"))
+        assertEquals("object", stepItem.getJSONObject("properties").getJSONObject("args").getString("type"))
+        assertEquals(listOf("tool", "args"), stepItem.getJSONArray("required").let { e -> (0 until e.length()).map { e.getString(it) } })
+        assertEquals(listOf("steps"), required("batch"))
         // No-argument tools omit parameters entirely.
         assertFalse(tool("clear_ink").has("parameters"))
         assertFalse(tool("refresh_screen").has("parameters"))

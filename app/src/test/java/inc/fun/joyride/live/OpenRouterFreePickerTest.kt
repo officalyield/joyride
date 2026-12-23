@@ -71,40 +71,58 @@ class OpenRouterFreePickerTest {
         assertNull(OpenRouterFreePicker.parseModel(JSONObject().put("id", "")))
     }
 
-    @Test fun rankKeepsOnlyFreeVisionModelsAndPrioritizesSpeedOverAudio() {
+    @Test fun rankKeepsOnlyFreeVisionModelsAndUsesBalancedCombinedScore() {
         val ranked = OpenRouterFreePicker.rank(OpenRouterFreePicker.parseModels(modelsJson))
         assertTrue(ranked.none { it.id == "paid/vision-pro" })
         assertTrue(ranked.none { it.id == "text-only:free" })
         assertEquals(5, ranked.size)
-        // Priority 1 is speed: the fast Flash vision model beats the slow audio+image Pro model.
-        assertEquals("google/gemini-2.0-flash-exp:free", ranked.first().id)
-        assertEquals("meta-llama/llama-3.2-11b-vision-instruct:free", ranked[1].id)
-        // Priority 2 (intelligence) beats priority 3 (audio) when speed is equal.
-        assertTrue(
-            ranked.indexOfFirst { it.id == "qwen/qwen2.5-vl-72b-instruct:free" } <
-                ranked.indexOfFirst { it.id == "google/gemini-2.5-pro:free" },
-        )
+        // Tier 1 is the balanced speed+intelligence composite, then audio and live tie-breakers.
+        for (m in ranked) {
+            val audio = OpenRouterFreePicker.audioScore(m.inputModalities, m.outputModalities)
+            val live = OpenRouterFreePicker.liveScore(m.id + " " + m.name)
+            val combined = m.score / OpenRouterFreePicker.COMBINED_UNIT
+            assertEquals(
+                m.score,
+                combined * OpenRouterFreePicker.COMBINED_UNIT + audio * OpenRouterFreePicker.AUDIO_UNIT + live * OpenRouterFreePicker.LIVE_UNIT,
+            )
+            assertTrue(m.isFree && m.hasImage)
+        }
         val best = OpenRouterFreePicker.pickBest(OpenRouterFreePicker.parseModels(modelsJson))!!
-        assertEquals("google/gemini-2.0-flash-exp:free", best.id)
+        assertTrue(best.isFree && best.hasImage)
+        // Ranked best first.
+        for (i in 1 until ranked.size) assertTrue(ranked[i - 1].score >= ranked[i].score)
     }
 
-    @Test fun strictPrioritySpeedThenIntelligenceThenAudioThenLive() {
-        // Place-value tiers: one point of a higher priority outweighs every lower tier combined.
-        val intelMax = OpenRouterFreePicker.INTELLIGENCE_MAX * OpenRouterFreePicker.INTELLIGENCE_UNIT
+    @Test fun tierOneBalancesSpeedAndIntelligenceFiftyFiftyThenAudioThenLive() {
+        // Place-value tiers: one combined point outweighs audio + live combined.
         val audioMax = OpenRouterFreePicker.AUDIO_MAX * OpenRouterFreePicker.AUDIO_UNIT
         val liveMax = OpenRouterFreePicker.LIVE_MAX * OpenRouterFreePicker.LIVE_UNIT
-        assertTrue(OpenRouterFreePicker.SPEED_UNIT > intelMax + audioMax + liveMax)
-        assertTrue(OpenRouterFreePicker.INTELLIGENCE_UNIT > audioMax + liveMax)
+        assertTrue(OpenRouterFreePicker.COMBINED_UNIT > audioMax + liveMax)
         assertTrue(OpenRouterFreePicker.AUDIO_UNIT > liveMax)
+        assertEquals(198, OpenRouterFreePicker.COMBINED_MAX)
+        assertEquals(198, OpenRouterFreePicker.combinedScore(99, 99))
+        // Symmetric 50/50 balance: swapping speed and intelligence gives the same combined score.
+        assertEquals(OpenRouterFreePicker.combinedScore(70, 50), OpenRouterFreePicker.combinedScore(50, 70))
+        assertEquals(120, OpenRouterFreePicker.combinedScore(70, 50))
 
-        // 1 speed: a small fast model beats a slow, smarter, audio-capable 72B model.
-        val big = OpenRouterFreePicker.parseModel(
-            model("a/big-vision-72b:free", "Big Vision 72B", listOf("text", "image", "audio"), context = 128_000),
+        // Balanced (fast AND smart) beats both a slow giant and a fast-but-dumb tiny model.
+        val slowGiant = OpenRouterFreePicker.parseModel(
+            model(
+                "a/giant-vision-72b-reasoning-pro:free", "Giant Vision 72B Reasoning Pro",
+                listOf("text", "image", "audio"), context = 128_000,
+            ),
         )!!
-        val smallFast = OpenRouterFreePicker.parseModel(
-            model("a/small-vision-7b:free", "Small Vision 7B", listOf("text", "image"), context = 16_000),
+        val fastDumb = OpenRouterFreePicker.parseModel(
+            model("a/tiny-vision-3b:free", "Tiny Vision 3B", listOf("text", "image"), context = 8_000, created = 1_735_689_600L),
         )!!
-        assertTrue(smallFast.score > big.score)
+        val balancedFlash = OpenRouterFreePicker.parseModel(
+            model(
+                "google/gemini-2.5-flash:free", "Google: Gemini 2.5 Flash (free)",
+                listOf("text", "image"), context = 1_048_576, created = 1_760_000_000L,
+            ),
+        )!!
+        assertTrue("balanced beats slow giant", balancedFlash.score > slowGiant.score)
+        assertTrue("balanced beats fast-but-dumb tiny", balancedFlash.score > fastDumb.score)
 
         // "gemini" must never be mistaken for the "mini" speed token.
         val geminiName = "a/gemini-3-27b:free gemini 3 27b"
@@ -114,19 +132,22 @@ class OpenRouterFreePickerTest {
             OpenRouterFreePicker.speedScore(geminiName, geminiName, 27.0),
         )
 
-        // 2 intelligence: equal speed -> smarter family wins over a plain one.
+        // Same speed → smarter family wins (intelligence shares Tier 1 equally with speed).
         val smart = OpenRouterFreePicker.parseModel(model("a/gemini-3-27b:free", "Gemini 3 27B", context = 128_000))!!
         val plain = OpenRouterFreePicker.parseModel(model("a/plain-27b:free", "Plain 27B", context = 128_000))!!
         assertTrue(smart.score > plain.score)
 
-        // 3 audio: equal speed + intelligence -> native audio input wins.
+        // Tier 2 audio: equal speed + intelligence → native audio input wins.
         val audio = OpenRouterFreePicker.parseModel(
             model("a/plain-27b-audio:free", "Plain 27B Audio", listOf("text", "image", "audio"), context = 128_000),
         )!!
-        assertEquals(plain.score + OpenRouterFreePicker.audioScore(listOf("text", "image", "audio")) * OpenRouterFreePicker.AUDIO_UNIT, audio.score)
+        assertEquals(
+            plain.score + OpenRouterFreePicker.audioScore(listOf("text", "image", "audio")) * OpenRouterFreePicker.AUDIO_UNIT,
+            audio.score,
+        )
         assertTrue(audio.score > plain.score)
 
-        // 4 live: equal speed + intelligence + audio -> live/realtime hint wins.
+        // Tier 3 live: equal speed + intelligence + audio → live/realtime hint wins.
         val live = OpenRouterFreePicker.parseModel(
             model("a/plain-27b-realtime:free", "Plain 27B Realtime", context = 128_000),
         )!!
@@ -280,7 +301,7 @@ class OpenRouterFreePickerTest {
 
     @Test fun toolsAndChatRequestBodyAreOpenAiCompatible() {
         val tools = OpenRouterFreePicker.toolsToOpenAi(GeminiLiveTools.declarations())
-        assertEquals(13, tools.length())
+        assertEquals(GeminiLiveTools.declarations().size, tools.length())
         val first = tools.getJSONObject(0)
         assertEquals("function", first.getString("type"))
         assertEquals("tap_element", first.getJSONObject("function").getString("name"))
@@ -292,7 +313,7 @@ class OpenRouterFreePickerTest {
         assertTrue(body.getBoolean("stream"))
         assertEquals("auto", body.getString("tool_choice"))
         assertFalse(body.getBoolean("parallel_tool_calls"))
-        assertEquals(13, body.getJSONArray("tools").length())
+        assertEquals(GeminiLiveTools.declarations().size, body.getJSONArray("tools").length())
 
         val textOnly = OpenRouterFreePicker.chatRequestBody("m:free", messages, null)
         assertFalse(textOnly.has("tools"))

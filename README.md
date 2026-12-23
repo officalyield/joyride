@@ -26,9 +26,15 @@
 - **보이스**: 기본 `Fola` (공식 기본값), 언어 `ko-KR`. `speech_config`는 배열 규격 `[{ "voice": "...", "language": "..." }]`.
 - **오디오**: Joyride의 WebRTC 스택(`JavaAudioDeviceModule` + 하드웨어 AEC/NS)으로 **Opus RTP 트랙** 송수신. 음소거는 `micTrack.enabled=false`로만 처리(WebRTC DataChannel에서 `input.audio.*`는 서버가 거부).
 - **영상 (기본: 실시간 Continuous 1 FPS)**: 세션이 연결되자마자 **매초(1000 ms) 신선한 JPEG을 `input.video.append`(DataChannel, raw < 48 KiB)로 실시간 전송**합니다. 화면이 그대로여도 하트비트 프레임을 계속 쏘아 모델이 "화면이 안 보여요 / 갱신해 볼게요"라고 멈추지 않습니다. 유료 WebRTC(`GeminiLiveSession`)와 무료 티어 WebSocket(`GeminiBidiLiveSession`) 모두 동일합니다. (수동으로 `On-Demand 절약` 선택 가능)
-- **네이티브 도구 호출**: `function_call` ↔ `function_result` (`call_id`, `name`, `is_error`, `result`). 13개 도구:
-  `tap_element`, `tap_xy`, `long_press`, `swipe`, `scroll`, `press_global`, `open_app`, `type_text`, `point_at`, `draw_ink`, `clear_ink`, `refresh_screen`, `wait_ms`.
-  JSON-in-text 파싱 없이 strict한 `{ "type": "function", "name", "description", "parameters" }` 스키마(소문자 JSON Schema 타입).
+- **네이티브 도구 호출**: `function_call` ↔ `function_result` (`call_id`, `name`, `is_error`, `result`). 20개 도구(v7):
+  `tap_element`, `tap_xy`, `double_tap`, `long_press`, `drag`, `swipe`, `pinch`, `scroll`, `press_global`, `press_key`, `open_app`, `type_text`, `editor_action`, `point_at`, `draw_ink`, `draw_strokes`, `clear_ink`, `refresh_screen`, `wait_ms`, `batch`.
+  JSON-in-text 파싱 없이 strict한 `{ "type": "function", "name", "description", "parameters" }` 스키마(소문자 JSON Schema 타입). 3개 엔진(WebRTC · Bidi WS · OpenRouter)이 `GeminiLiveTools.declarations()` 하나를 공유합니다.
+- **v7 복합 작업 도구** (모두 `GestureGeometry.kt` / `BatchSteps.kt` / `KeyComboParser.kt` 순수 헬퍼로 단위 테스트):
+  - `drag` — `hold_ms` 눌러잡기(아이콘·드래그 핸들·3D 기즈모) → 이징 샘플링 경로로 드래그 → 릴리스. 커서가 실제 경로를 실시간 추적.
+  - `draw_strokes` — 최대 12개 스트로크·스트로크당 120점, 중점 `quadTo` 베지어 스무딩으로 손그림 곡선.
+  - `pinch` — 두 손가락 줌·회전(`rotate_deg`, +시계방향)·팬(`pan_dx`, `pan_dy`) 동시 스트로크 2개.
+  - `double_tap`(단어/객체 선택), `type_text` `mode: paste|replace|append`+`press_enter`(멀티라인 코드는 클립보드 페이스트, 이전 클립보드 복원), `editor_action`(select_all/copy/paste/cut/undo/redo/enter/clear/move_cursor), `press_key`(내장 경량 `JoyrideIme` 또는 접근성 폴백), `batch`(최대 12단계 순차 실행, 중첩 불가, 단계별 `SafetyGate`, 마지막에 신선한 AX 트리 1개).
+  - 도구 실행 배지(`▶ ...`)는 logcat에만 기록하고 상단 `SkydiveAnnouncement` 배너에는 띄우지 않습니다(배너는 실제 AI 발화·인사·전사만).
 - **세션 수명**: `interaction.requires_reconnection` 수신 시 로컬 오디오 트랙·마이크를 유지한 채 같은 `interaction.id`로 새 SDP 핸드셰이크(PeerConnection + DataChannel만 재생성, 최대 3회 재시도). `interaction.status_update(idle)`·`output.transcript.*`·`output.interrupted`·`error` 처리. `usage_update`/`step.*`는 안전 무시.
 
 ### 2. 실시간 Continuous 1 FPS 화면 스트림 (기본) + On-Demand 절약 (수동 옵션)
@@ -59,11 +65,12 @@
 - **암호화된 OpenRouter API 키** 입력 + `그지 폴백 사용` 스위치 + **`다시 고르기 / 테스트`** 버튼.
 - **`OpenRouterFreePicker.kt`**:
   - `https://openrouter.ai/api/v1/models`를 동적 조회(10분 캐시, 오프라인 시 큐레이션 목록).
-  - `:free`(또는 prompt·completion 가격 $0) + **이미지 입력 가능(비전)** 이 필수 기본 필터. 그 위에서 **속도 > 지능 > audio > live** 우선순위의 자리값 티어 점수로 자동 선택: `점수 = 속도(0..99)×10,000 + 지능(0..99)×100 + audio(0..9)×10 + live(0..9)` → 상위 티어 1점이 하위 티어 전체를 항상 이깁니다.
-    - **1 속도**: `flash/lite/mini/nano/instant/turbo/fast/haiku/small/tiny/micro…` 이름 토큰(단어 경계 매칭이라 `gemini`는 `mini`로 오인하지 않음), 작은 파라미터 티어(≤8B·≤15B·≤30B), 저지연·고처리량 힌트 가점 / `pro·max·ultra·opus·thinking·reasoning·r1·o1~o4`·70B 초과는 감점.
-    - **2 지능**: 모델 패밀리(gemini/gpt/claude/deepseek/qwen/llama…), 파라미터 티어, reasoning 키워드, 플래그십 토큰, 네이티브 도구 지원, 컨텍스트 길이, 최신성.
-    - **3 audio**: 네이티브 audio 입력(+6)·출력(+3) 모달리티.
-    - **4 live**: `live/realtime/duplex/omni/native-audio/streaming` 힌트(이름·설명).
+  - `:free`(또는 prompt·completion 가격 $0) + **이미지 입력 가능(비전)** 이 필수 기본 필터. 그 위에서 **속도·지능 균형 > audio > live** 우선순위의 자리값 티어 점수로 자동 선택: `combined = 속도(0..99) + 지능(0..99)` (50/50 균형) → `점수 = combined×100 + audio(0..9)×10 + live(0..9)` → 상위 티어 1점이 하위 티어 전체를 항상 이깁니다.
+    - **1 속도·지능 균형(50/50)**: 빠르면서 똑똑한 모델(예: Gemini Flash)이 느린 대형 모델과 빠르지만 무식한 초소형 모델을 모두 이깁니다.
+      - 속도 구성: `flash/lite/mini/nano/instant/turbo/fast/haiku/small/tiny/micro…` 이름 토큰(단어 경계 매칭이라 `gemini`는 `mini`로 오인하지 않음), 작은 파라미터 티어(≤8B·≤15B·≤30B), 저지연·고처리량 힌트 가점 / `pro·max·ultra·opus·thinking·reasoning·r1·o1~o4`·70B 초과는 감점.
+      - 지능 구성: 모델 패밀리(gemini/gpt/claude/deepseek/qwen/llama…), 파라미터 티어, reasoning 키워드, 플래그십 토큰, 네이티브 도구 지원, 컨텍스트 길이, 최신성.
+    - **2 audio**: 네이티브 audio 입력(+6)·출력(+3) 모달리티.
+    - **3 live**: `live/realtime/duplex/omni/native-audio/streaming` 힌트(이름·설명).
   - UI에 **현재 자동 선택된 모델** · 점수 · 온/오프라인 출처 표시.
 - **`OpenRouterFallbackSession.kt`** (토글 시에만 활성):
   - 동일한 **웜 MediaProjection 버퍼 + 실시간 1 FPS 캡처 + 컴팩트 AX 트리 + `SafetyGate` + Joyride 오버레이**를 그대로 공유. 매 사용자 턴 · 매 도구 라운드마다 `requestImmediateFrame()`으로 게이트/해시를 무시한 강제 새 스크린샷 + 새 AX 트리를 첨부합니다.
@@ -83,18 +90,20 @@ joyride-gemini-live/
 │  │  ├─ MainActivity.kt                  # 페이지 전환, 키 테스트, MediaProjection 요청, 설정 저장, OpenRouter 픽커
 │  │  └─ art/GeminiSetupViews.kt          # API 키 온보딩 · Gemini 설정 · 그지를 위한 메뉴(이스터에그)
 │  ├─ src/main/res/xml/accessibility.xml  # canTakeScreenshot(폴백 캡처) + windowContentChanged/viewScrolled
-│  └─ src/test/java/inc/fun/joyride/      # JUnit 테스트 21개 클래스 (116개 테스트)
+│  ├─ src/main/java/inc/fun/joyride/JoyrideIme.kt  # 내장 경량 IME(press_key 주입) + JoyrideImeBridge
+│  └─ src/test/java/inc/fun/joyride/      # JUnit 테스트 (v7 도구·기하·키조합·랭킹 테스트 포함)
 ├─ kernel/service/src/inc/fun/joyride/
 │  ├─ live/
 │  │  ├─ GeminiLiveProtocol.kt            # Live Interactions REST/SDP/DataChannel 프로토콜 (순수 Kotlin)
 │  │  ├─ GeminiLiveSession.kt             # WebRTC 오디오 + "events" DataChannel + 재연결 (LiveEngine)
-│  │  ├─ GeminiLiveTools.kt               # 13개 function 도구 선언/인자 헬퍼
+│  │  ├─ GeminiLiveTools.kt               # 20개 function 도구 선언/인자 헬퍼 (3개 엔진 공유)
+│  │  ├─ GestureGeometry.kt / BatchSteps.kt / KeyComboParser.kt  # v7 순수 기하·배치·키조합 헬퍼
 │  │  ├─ GeminiLiveToolExecutor.kt        # 도구 실행, 스마트 정착 폴링, AX 포함 function_result
 │  │  ├─ GeminiLiveSettings.kt            # AndroidKeyStore AES-GCM (Gemini/OpenRouter 키), 설정
-│  │  ├─ GeminiLiveSystemPrompt.kt        # 한국어/영어 초고속 폰 제어 시스템 프롬프트 (+Duplex 애드endum)
+│  │  ├─ GeminiLiveSystemPrompt.kt        # 경량 초고속 폰 제어 시스템 프롬프트 (+Duplex 애드endum)
 │  │  ├─ GeminiLiveConnectionProbe.kt     # "Test connection" — Live Interactions 세션 생성 후 즉시 취소
 │  │  ├─ CompactAxTree.kt / CoordinateMapper.kt / AccessibilityAxReader.kt
-│  │  ├─ SafetyGate.kt                    # 비밀번호/OTP 입력 차단 + 위험 동작 물리 확인
+│  │  ├─ SafetyGate.kt                    # 비밀번호/OTP 입력 차단 + 위험 동작 물리 확인 (batch·editor_action·press_key 포함)
 │  │  ├─ OnDemandVision.kt                # OnDemandVisionGate 상태머신 + FrameHash
 │  │  ├─ OnDemandScreenCapture.kt         # 웜 MediaProjection 버퍼 + takeScreenshot 폴백 + JPEG<48KiB(자동 계산)
 │  │  ├─ VisionProfile.kt                 # VisionMode(기본 CONTINUOUS 1 FPS / ON_DEMAND), VisionProfile(Eco/Balanced/Turbo)

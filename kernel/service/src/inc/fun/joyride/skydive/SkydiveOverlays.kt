@@ -171,6 +171,11 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         pointer.point(x, y, press, travelMs)
     }
 
+    /** Glide the cursor along a real pixel polyline (drag / drawing stroke). Safe from any thread. */
+    fun trace(points: FloatArray, durationMs: Long) = onMain {
+        pointer.trace(points, durationMs)
+    }
+
     /**
      * Glides the cursor to (x, y) and blocks the calling worker thread until it has arrived (plus the
      * brief hover before a press), so a tap lands exactly when Joy visibly reaches the target.

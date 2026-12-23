@@ -194,9 +194,10 @@ class SkydiveForeground : Service() {
         }
 
         override fun onToolCallBadge(text: String) {
+            // Diagnostic only — never pop tool badges onto the top announcement banner.
+            android.util.Log.d("Joyride", text)
             main.post {
                 if (active !== this@SkydiveForeground) return@post
-                controls?.announce(text)
                 MainActivity.update(text)
             }
         }
@@ -298,9 +299,10 @@ class SkydiveForeground : Service() {
                         capture?.await(2_500L)
                     }
                     override fun onStatus(text: String) {
+                        // Tool status stays off the top announcement banner (speech/transcript only).
+                        android.util.Log.d("Joyride", text)
                         main.post {
                             if (active !== this@SkydiveForeground) return@post
-                            controls?.announce(text)
                             MainActivity.update(text)
                         }
                     }

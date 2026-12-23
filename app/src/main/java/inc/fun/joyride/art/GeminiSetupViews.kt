@@ -69,7 +69,7 @@ private fun Context.fieldRow(label: String, control: View, helper: String? = nul
  * Shared OpenRouter `:free` fallback panel (the "거지새끼를 위한 것" easter egg).
  * Used both by Settings (`· 그지를 위한 메뉴 ·`) and at the bottom of the very first API-key screen
  * (`· 거지새끼를 위한 것 ·`) so a user with no Gemini key can pick & save an OpenRouter `:free` vision
- * model and start right away. Auto-ranking lives in OpenRouterFreePicker: 1 속도 > 2 지능 > 3 audio > 4 live.
+ * model and start right away. Auto-ranking lives in OpenRouterFreePicker: 1 속도·지능 균형 > 2 audio > 3 live.
  */
 internal class OpenRouterPanelView(
     context: Context,
@@ -104,7 +104,7 @@ internal class OpenRouterPanelView(
         text = "다시 고르기 / 테스트"
         setOnClickListener {
             status.visibility = VISIBLE
-            status.text = "OpenRouter :free 모델 목록을 확인하고 속도 > 지능 > audio > live 순으로 :free 비전 모델을 고릅니다…"
+            status.text = "OpenRouter :free 모델 목록을 확인하고 속도·지능 균형 > audio > live 순으로 :free 비전 모델을 고릅니다…"
             onPick(keyField.text?.toString()?.trim().orEmpty())
         }
     }
@@ -121,7 +121,7 @@ internal class OpenRouterPanelView(
         addView(context.label("거지새끼를 위한 무료 폴백 (OpenRouter :free)", 15, Color.WHITE).apply { gravity = Gravity.START })
         addView(
             context.label(
-                "Gemini API 키 없이도 OpenRouter :free 비전 모델(:free + 이미지 입력 가능 필수 · 1 속도 > 2 지능 > 3 audio > 4 live 순 자동 선택)로 화면을 보고 조작합니다. " +
+                "Gemini API 키 없이도 OpenRouter :free 비전 모델(:free + 이미지 입력 가능 필수 · 1 속도·지능 균형 > 2 audio > 3 live 순 자동 선택)로 화면을 보고 조작합니다. " +
                     "음성은 Android 음성인식(ko-KR)+TTS로 듣고 말하며, 오디오 입력을 지원하는 모델이면 최근 8초 녹음(WAV)도 함께 보냅니다. " +
                     "429/503/404/타임아웃이면 다음 :free 모델로 즉시 넘어가고 60초 동안 식혀 둡니다.",
                 12,
