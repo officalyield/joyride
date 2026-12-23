@@ -248,7 +248,7 @@ internal class GeminiSettingsView(
         text = "다시 고르기 / 테스트"
         setOnClickListener {
             openRouterStatus.visibility = VISIBLE
-            openRouterStatus.text = "OpenRouter :free 모델 목록을 확인하고 가장 똑똑한 비전 모델을 고릅니다…"
+            openRouterStatus.text = "OpenRouter :free 모델 목록을 확인하고 속도 > 지능 > audio > live 순으로 :free 비전 모델을 고릅니다…"
             onPickOpenRouter(openRouterKeyField.text?.toString()?.trim().orEmpty())
         }
     }
@@ -260,7 +260,7 @@ internal class GeminiSettingsView(
         addView(context.label("그지를 위한 무료 폴백 (OpenRouter :free)", 15, Color.WHITE))
         addView(
             context.label(
-                "이 메뉴는 이스터에그예요. Gemini Live 없이도 OpenRouter :free 비전 모델(:free·이미지 필수·오디오+이미지 우선 자동 선택)로 화면을 보고 조작합니다. " +
+                "이 메뉴는 이스터에그예요. Gemini Live 없이도 OpenRouter :free 비전 모델(:free + 이미지 필수 기본 · 속도 > 지능 > audio > live 순 자동 선택)로 화면을 보고 조작합니다. " +
                     "음성은 Android 음성인식(ko-KR)+TTS로 듣고 말하며, 오디오 입력을 지원하는 모델이면 최근 8초 녹음(WAV)도 함께 보냅니다. " +
                     "429/503/404/타임아웃이면 다음 :free 모델로 즉시 넘어가고 60초 동안 식혀 둡니다.",
                 12,

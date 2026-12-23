@@ -71,20 +71,24 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         wm.addView(layer, layout(MATCH_PARENT, MATCH_PARENT, FLAG_NOT_TOUCHABLE or FLAG_KEEP_SCREEN_ON))
     }
 
-    fun connected(voice: Boolean) {
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
+    }
+
+    fun connected(voice: Boolean) = onMain {
         if (voice) pointer.greet() else pointer.finishConnecting()
     }
 
-    fun dismissGreeting() = pointer.dismissGreeting()
+    fun dismissGreeting() = onMain { pointer.dismissGreeting() }
 
-    fun announce(value: String) = banner.show(value).also { if (it) pointer.dismissGreeting() }
-
-    /** Live transcript caption of Gemini's spoken answer (persistent until cleared). */
-    fun showTranscript(value: String) {
-        banner.show(value, persistent = true)
+    fun announce(value: String) = onMain {
+        if (banner.show(value)) pointer.dismissGreeting()
     }
 
-    fun hideTranscript() = banner.dismiss()
+    /** Live transcript caption of Gemini's spoken answer (persistent until cleared). */
+    fun showTranscript(value: String) = onMain { banner.show(value, persistent = true) }
+
+    fun hideTranscript() = onMain { banner.dismiss() }
 
     fun showAxMap(text: String?) {
         main.post {
@@ -100,6 +104,15 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     fun hideAxMap() = showAxMap(null)
 
     fun draw(params: JSONObject, width: Int, height: Int): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (layer.parent == null) return false
+            main.post { drawOnMain(params, width, height) }
+            return true
+        }
+        return drawOnMain(params, width, height)
+    }
+
+    private fun drawOnMain(params: JSONObject, width: Int, height: Int): Boolean {
         if (!layer.isAttachedToWindow) return false
         if (params.optBoolean("clear")) {
             ink.clear()
@@ -109,11 +122,15 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         return ink.add(params, width, height).also { if (it) pointer.dismissGreeting() }
     }
 
-    fun point(x: Float, y: Float, press: Boolean, travelMs: Long = 100) {
+    /** Cursor glide + optional press ring. Safe from any thread (always applied on main). */
+    fun point(x: Float, y: Float, press: Boolean, travelMs: Long = 100) = onMain {
         pointer.point(x, y, press, travelMs)
     }
 
-    fun targetChanged(available: Boolean) {
+    /** Immediate tap ring feedback at (x, y) without changing the cursor target. */
+    fun pulse(x: Float, y: Float) = onMain { pointer.pulseAt(x, y) }
+
+    fun targetChanged(available: Boolean) = onMain {
         ink.clear()
         pointer.targetChanged(available)
         banner.dismiss()
@@ -297,6 +314,6 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     override fun close() {
         cancelConfirm(null)
         targetChanged(false)
-        if (layer.parent != null) wm.removeViewImmediate(layer)
+        runCatching { if (layer.parent != null) wm.removeViewImmediate(layer) }
     }
 }

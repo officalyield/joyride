@@ -87,7 +87,7 @@ internal class GeminiLiveSession(
         private const val TAG = "Joyride"
         private const val JSON_MEDIA = "application/json; charset=utf-8"
         private const val MAX_RECONNECT_ATTEMPTS = 3
-        private const val MAX_DATACHANNEL_MESSAGE_BYTES = 64 * 1024 - 1024
+        private const val MAX_DATACHANNEL_MESSAGE_BYTES = GeminiLiveProtocol.MAX_DATACHANNEL_MESSAGE_BYTES
 
         private var initialized = false
 
@@ -293,6 +293,11 @@ internal class GeminiLiveSession(
         peer.setAudioRecording(false)
         checkNotNull(micTrack).let { mic ->
             peer.addTransceiver(mic, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV))
+            // Reconnect rebuilds the PeerConnection only; microphone.connect() is not called again,
+            // so restore the live mic state here or the microphone stays dead after reconnecting.
+            val wantsMic = !microphone.muted && !closed
+            mic.setEnabled(wantsMic)
+            if (wantsMic) peer.setAudioRecording(true)
         }
         // Audio-only session with a recvonly video m-line (official SDK behaviour). Vision is sent as gated
         // input.video.append JPEG frames over the events DataChannel, NOT as a continuous RTP video track.
@@ -368,10 +373,10 @@ internal class GeminiLiveSession(
         Log.i(TAG, "Events DataChannel open (first=" + first + ")")
         channelOpen.complete(Unit)
         if (first) {
-            scope.launch {
-                if (closed) return@launch
+            main.post {
+                if (closed) return@post
                 microphone.connect()
-                main.post { if (!closed) listener.onConnected(true) }
+                listener.onConnected(true)
             }
         } else {
             main.post { if (!closed) listener.onReconnected() }
@@ -394,7 +399,10 @@ internal class GeminiLiveSession(
         val dc = channel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         val bytes = event.toString().toByteArray(Charsets.UTF_8)
-        if (bytes.size > MAX_DATACHANNEL_MESSAGE_BYTES) return false
+        if (bytes.size > MAX_DATACHANNEL_MESSAGE_BYTES) {
+            Log.w(TAG, "Dropped DataChannel event ${event.optString("event_type")} (${bytes.size} bytes > $MAX_DATACHANNEL_MESSAGE_BYTES)")
+            return false
+        }
         return runCatching {
             synchronized(lock) { dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false)) }
         }.getOrDefault(false)
@@ -492,7 +500,8 @@ internal class GeminiLiveSession(
                 is GeminiLiveProtocol.ServerEvent.ServerError -> {
                     val message = GeminiLiveProtocol.serverErrorFor(event.code, event.message)
                     val quota = event.code.lowercase().let {
-                        it.contains("rate_limit") || it.contains("quota") || it.contains("too_many")
+                        it.contains("rate_limit") || it.contains("quota") || it.contains("too_many") ||
+                            it.contains("resource_exhausted")
                     }
                     if (quota) finish(message) else main.post { if (!closed) listener.onStatus(message) }
                 }
@@ -532,7 +541,9 @@ internal class GeminiLiveSession(
                     lastError = e
                     Log.w(TAG, "Reconnect attempt $attempt failed: " + e.javaClass.simpleName)
                     disposePeerConnection()
-                    delay(400L * attempt)
+                    // Fast exponential backoff with jitter so retries never stampede the SDP endpoint.
+                    val base = (300L shl (attempt - 1)).coerceAtMost(2_400L)
+                    delay(base + kotlin.random.Random.nextLong(0L, 180L))
                 }
             }
             if (lastError != null && !closed && !closedByUser) {
@@ -564,7 +575,8 @@ internal class GeminiLiveSession(
     // ---- Finish / close -----------------------------------------------------------------
 
     private fun finishCompleted() {
-        if (closed) return
+        if (closedByUser) return
+        if (!finishGuard.compareAndSet(false, true)) return
         closed = true
         ready = false
         notifyClosed("세션이 종료되었습니다")
@@ -586,7 +598,8 @@ internal class GeminiLiveSession(
 
     private fun cleanup() {
         if (!cleanGuard.compareAndSet(false, true)) return
-        main.removeCallbacksAndMessages(null)
+        // Never wipe the main queue here: the onClosed notification is posted there and removing it
+        // would leave the session host stuck in a live state forever. Other callbacks guard on `closed`.
         disposePeerConnection()
         runCatching { micTrack?.dispose() }
         micTrack = null

@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
 import android.content.Intent
+import android.graphics.Rect
 import android.os.PowerManager
 import android.text.InputType
 import android.view.View
@@ -101,7 +102,43 @@ class SkydiveWindows : AccessibilityService() {
         }
     }
 
-    data class Target(val id: Int, val app: String, val keyboard: Int?, val editor: AccessibilityNodeInfo?,
+        /**
+     * Performs the accessibility ACTION_CLICK of the smallest clickable node containing (px, py) — this
+     * walks up to the nearest clickable ancestor naturally because only clickable nodes are candidates.
+     * Returns false for custom-drawn / Compose / WebView / game surfaces so the caller can fall back to
+     * a real dispatchGesture tap at the same coordinates.
+     */
+    fun clickAt(px: Int, py: Int): Boolean {
+        val root = target()?.root ?: return false
+        val point = Rect(px, py, px + 1, py + 1)
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 600) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (depth > 40) continue
+            val bounds = Rect()
+            runCatching { node.getBoundsInScreen(bounds) }
+            if (node.isVisibleToUser && node.isEnabled && node.isClickable && Rect.intersects(bounds, point)) {
+                val area = bounds.width().toLong().coerceAtLeast(0L) * bounds.height().toLong().coerceAtLeast(0L)
+                if (area < bestArea) {
+                    bestArea = area
+                    best = node
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                runCatching { node.getChild(i) }.getOrNull()?.let { queue.addLast(it to depth + 1) }
+            }
+        }
+        val clickable = best ?: return false
+        return runCatching { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+    }
+
+data class Target(val id: Int, val app: String, val keyboard: Int?, val editor: AccessibilityNodeInfo?,
                       val input: Binding? = null, val root: AccessibilityNodeInfo? = null)
     fun target(): Target? {
         if (instance !== this || getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked ||

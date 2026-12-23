@@ -184,6 +184,14 @@ class OnDemandVisionGate(
         }
     }
 
+    /** Called after a reconnect or session reset: drop stale pending calls/utterance state so the gate cannot stick in TASK_ACTIVE. */
+    fun reset() {
+        taskDepth = 0
+        pendingCalls = 0
+        utteranceActive = false
+        state = State.IDLE
+    }
+
     /** Called after the capture layer tried to send for a granted request. */
     fun onFrameAttempt(nowMs: Long, trigger: VisionTrigger, sent: Boolean) {
         if (trigger == VisionTrigger.SPEECH_ONSET) lastSpeechFrameAtMs = nowMs

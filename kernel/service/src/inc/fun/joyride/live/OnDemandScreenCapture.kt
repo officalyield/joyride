@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - If MediaProjection is unavailable/not granted (or stopped mid-session) it falls back gracefully to
  *    AccessibilityService.takeScreenshot(displayId).
  *  - Every frame is scaled to VisionProfile.maxSide, hash-deduplicated (FrameHash), JPEG-encoded to
- *    raw < 48 KiB (64 KiB SCTP DataChannel cap) and sent as ONE `input.video.append` event.
+ *    raw < 48 KiB (derived from the 64 KiB SCTP DataChannel cap) and sent as ONE `input.video.append` event.
  *  - Idle: 0 frames sent. Speech onset: 1 frame. Each settled UI action: 1 frame (if changed) + AX state.
  *  - Optional CONTINUOUS mode: 1 FPS ticks.
  */
@@ -187,15 +187,29 @@ internal class OnDemandScreenCapture(
 
     fun onFunctionCallCompleted() = handler.post { if (!closed) gate.onFunctionCallCompleted(SystemClock.uptimeMillis()) }
 
+    /** Result of an asynchronously started gated action frame (lets AX read and JPEG encode overlap). */
+    class FrameCapture internal constructor() {
+        internal val latch = CountDownLatch(1)
+        internal val sent = AtomicBoolean(false)
+
+        fun await(timeoutMs: Long): Boolean = try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS) && sent.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
     /**
-     * Called synchronously from the tool worker right after a UI-mutating action settled (blocking
-     * briefly until the warm frame is encoded & queued on the DataChannel) so the fresh frame travels
-     * alongside the function_result. [force] = refresh_screen (bypasses the hash dedupe once).
+     * Starts the gated action frame on the vision thread WITHOUT blocking the caller, so the tool thread
+     * can read the AX tree concurrently while the warm frame is encoded. Await the returned capture.
      */
-    fun captureActionFrame(force: Boolean): Boolean {
-        if (closed) return false
-        val latch = CountDownLatch(1)
-        val sent = AtomicBoolean(false)
+    fun beginActionFrame(force: Boolean): FrameCapture {
+        val capture = FrameCapture()
+        if (closed) {
+            capture.latch.countDown()
+            return capture
+        }
         handler.post {
             try {
                 if (!closed) {
@@ -203,18 +217,26 @@ internal class OnDemandScreenCapture(
                     gate.onTaskStart()
                     val trigger = if (force) VisionTrigger.REFRESH_SCREEN else VisionTrigger.ACTION_SETTLE
                     val decision = if (force) gate.onRefreshScreenRequest() else gate.onActionFrameRequest(now)
-                    if (decision.send) sent.set(attempt(now, trigger, force))
+                    if (decision.send) capture.sent.set(attempt(now, trigger, force))
                     gate.onTaskEnd(SystemClock.uptimeMillis())
                 }
             } finally {
-                latch.countDown()
+                capture.latch.countDown()
             }
         }
-        return try {
-            latch.await(2_500L, TimeUnit.MILLISECONDS) && sent.get()
-        } catch (_: InterruptedException) {
-            false
-        }
+        return capture
+    }
+
+    /**
+     * Called synchronously from the tool worker right after a UI-mutating action settled (blocking
+     * briefly until the warm frame is encoded & queued on the DataChannel) so the fresh frame travels
+     * alongside the function_result. [force] = refresh_screen (bypasses the hash dedupe once).
+     */
+    fun captureActionFrame(force: Boolean): Boolean = beginActionFrame(force).await(2_500L)
+
+    /** After a WebRTC reconnect: clear stale pending tool/utterance state in the vision gate. */
+    fun onSessionReconnected() {
+        handler.post { if (!closed) gate.reset() }
     }
 
     /** Optional CONTINUOUS mode tick (1 FPS); no-op in ON_DEMAND. */
@@ -334,17 +356,21 @@ internal class OnDemandScreenCapture(
             var errorCode = 0
             val callback = object : AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                    val buffer = screenshot.hardwareBuffer
                     try {
-                        val buffer = screenshot.hardwareBuffer
                         val hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                        runCatching { buffer.close() }
                         if (hardware != null) {
-                            result = hardware.copy(Bitmap.Config.ARGB_8888, false)
-                            hardware.recycle()
+                            try {
+                                // Copy to software pixels BEFORE closing the HardwareBuffer.
+                                result = hardware.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                hardware.recycle()
+                            }
                         }
                     } catch (_: Throwable) {
                         result = null
                     } finally {
+                        runCatching { buffer.close() }
                         latch.countDown()
                     }
                 }
@@ -387,8 +413,8 @@ internal class OnDemandScreenCapture(
     }
 
     /**
-     * Compress to JPEG under the 48 KiB DataChannel ceiling: lower quality first, then downscale.
-     * Returns null only if every attempt fails.
+     * Compress to JPEG under the DataChannel ceiling (derived from MAX_DATACHANNEL_MESSAGE_BYTES): lower
+     * quality first, then downscale. Returns null only if every attempt fails.
      */
     private fun encodeUnderLimit(source: Bitmap, startQuality: Int): ByteArray? {
         var current: Bitmap = source

@@ -51,6 +51,8 @@ class SkydiveForeground : Service() {
         private const val TAG = "Joyride"
         private const val HOLD_LIMIT_MS = 10_000L
         private const val ANNOUNCEMENT_MS = 6_500L
+        /** Accidental quick screen-off (power blip) can come back; only a real lock ends the session. */
+        private const val SCREEN_OFF_GRACE_MS = 1_500L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -75,8 +77,19 @@ class SkydiveForeground : Service() {
     val framesSent: Long get() = vision?.framesSent ?: 0L
 
     private val locked = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    // Give a quick screen-off/screen-on blip a short grace period before ending.
+                    main.removeCallbacks(screenOffEnd)
+                    main.postDelayed(screenOffEnd, SCREEN_OFF_GRACE_MS)
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> main.removeCallbacks(screenOffEnd)
+            }
+        }
     }
+
+    private val screenOffEnd = Runnable { if (active === this@SkydiveForeground) end("Screen locked") }
 
     private val continuousTicker = object : Runnable {
         override fun run() {
@@ -108,6 +121,8 @@ class SkydiveForeground : Service() {
         override fun onReconnected() {
             main.post {
                 if (active !== this@SkydiveForeground) return@post
+                // Drop stale pending tool/utterance gate state so vision returns to 0-FPS idle cleanly.
+                vision?.onSessionReconnected()
                 MainActivity.update(getString(R.string.listening))
             }
         }
@@ -203,9 +218,25 @@ class SkydiveForeground : Service() {
             .setContentIntent(stop).setOngoing(true).build()
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
             (if (projection != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
-        startForeground(1, note, types)
+        try {
+            startForeground(1, note, types)
+        } catch (e: RuntimeException) {
+            // Android 14+ throws SecurityException when RECORD_AUDIO/MediaProjection consent was revoked.
+            Log.w(TAG, "startForeground failed: " + e.javaClass.simpleName)
+            MainActivity.update("세션을 시작할 수 없습니다. 마이크 권한과 화면 캡처 권한을 다시 허용해 주세요.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         current.value = this
-        registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+        registerReceiver(
+            locked,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
+            RECEIVER_NOT_EXPORTED,
+        )
         try {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
             controls = SkydiveOverlays(ax, ANNOUNCEMENT_MS)
@@ -221,8 +252,10 @@ class SkydiveForeground : Service() {
                     override fun onSnapshot(snapshot: AxSnapshot?) {
                         if (axOverlayVisible) controls?.showAxMap(snapshot?.text) else controls?.hideAxMap()
                     }
-                    override fun onCaptureFrame(force: Boolean) {
-                        vision?.captureActionFrame(force)
+                    override fun startCaptureFrame(force: Boolean): OnDemandScreenCapture.FrameCapture? =
+                        vision?.beginActionFrame(force)
+                    override fun awaitCaptureFrame(capture: OnDemandScreenCapture.FrameCapture?) {
+                        capture?.await(2_500L)
                     }
                     override fun onStatus(text: String) {
                         main.post { controls?.announce(text) }
@@ -335,6 +368,8 @@ class SkydiveForeground : Service() {
         main.removeCallbacksAndMessages(null)
         transcriptHide = null
         runCatching { unregisterReceiver(locked) }
+        // Capture before nulling the pipeline (the getter reads `vision`).
+        val sentFrames = vision?.framesSent ?: 0L
         vision?.close()
         vision = null
         live?.close()
@@ -354,7 +389,7 @@ class SkydiveForeground : Service() {
         val message = reason ?: "Session ended"
         MainActivity.update(reason.orEmpty())
         if (reason != null && !pillShown) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
-        Log.i(TAG, "$message · ${SystemClock.elapsedRealtime() - startedAt} ms · frames sent: ${framesSent}")
+        Log.i(TAG, "$message · ${SystemClock.elapsedRealtime() - startedAt} ms · frames sent: $sentFrames")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

@@ -56,7 +56,7 @@ object GeminiLiveConnectionProbe {
                         .header("x-goog-api-key", key)
                         .post("{}".toRequestBody(JSON_MEDIA.toMediaType()))
                         .build()
-                    client.newCall(cancel).execute().close()
+                    client.newCall(cancel).execute().use { }
                 }
                 return Result.Ok
             }

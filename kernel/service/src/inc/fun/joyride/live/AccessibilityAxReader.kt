@@ -11,6 +11,7 @@ object AccessibilityAxReader {
     private const val MAX_DEPTH = 48
 
     fun snapshot(ax: SkydiveWindows, screenWidth: Int, screenHeight: Int, nowMs: Long): AxSnapshot? {
+        if (screenWidth <= 0 || screenHeight <= 0) return null
         val target = ax.target() ?: return null
         val root = target.root
         if (root == null) {
@@ -44,7 +45,6 @@ object AccessibilityAxReader {
             }
             return CompactAxTree.build(target.app, screenWidth, screenHeight, candidates, nowMs)
         }
-        if (screenWidth <= 0 || screenHeight <= 0) return null
         val screen = Rect(0, 0, screenWidth, screenHeight)
         val candidates = ArrayList<AxNode>(64)
         val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()

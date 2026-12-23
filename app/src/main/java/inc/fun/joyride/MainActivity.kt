@@ -67,6 +67,9 @@ class MainActivity : ComponentActivity() {
     private val accessGuide = AccessGuide.current()
     // A service can still be enabled while Android is rebinding it after an update.
     private val controlsEnabled get() = connected || isServiceEnabled(contentResolver, controls)
+    /** A Gemini key is not required when the OpenRouter :free fallback is enabled with an OpenRouter key. */
+    private fun canStart(): Boolean =
+        settings.hasApiKey() || (settings.openRouterFallbackEnabled && settings.hasOpenRouterKey())
     private val controlsWait = ControlsWait()
     private val main = Handler(Looper.getMainLooper())
     private val reconnectTimeout = Runnable { refresh() }
@@ -120,7 +123,7 @@ class MainActivity : ComponentActivity() {
                 live -> Page.HOME
                 saved != null -> saved
                 !setup.getBoolean("welcomed", false) -> Page.WELCOME
-                !settings.hasApiKey() -> Page.KEY
+                !canStart() -> Page.KEY
                 !setup.getBoolean("finished", false) -> Page.ACCESS
                 else -> Page.HOME
             },
@@ -238,7 +241,7 @@ class MainActivity : ComponentActivity() {
             controlsWait.deadline = 0L
             offerWidget = false
         }
-        if ((page == Page.HOME || page == Page.ACCESS) && !settings.hasApiKey() && !live) {
+        if ((page == Page.HOME || page == Page.ACCESS) && !canStart() && !live) {
             pendingStart = false
             controlsWait.deadline = 0L
             keyEditing = false
@@ -341,12 +344,15 @@ class MainActivity : ComponentActivity() {
         settings.visionMode = ui.visionMode
         settings.visionProfile = ui.visionProfile
         settings.showAxOverlay = ui.showAxOverlay
+        var saveError: String? = null
         if (ui.openRouterKeyInput.isNotBlank()) {
-            runCatching { settings.saveOpenRouterKey(ui.openRouterKeyInput) }
+            runCatching { settings.saveOpenRouterKey(ui.openRouterKeyInput) }.onFailure {
+                saveError = "OpenRouter 키를 안전하게 저장하지 못했습니다: " + (it.message ?: "KeyStore")
+            }
         }
         settings.openRouterFallbackEnabled = ui.openRouterFallbackEnabled
         SkydiveForeground.active?.setAxOverlayVisible(ui.showAxOverlay)
-        message = if (live) "설정을 저장했습니다. 모델·보이스·화면 전송 모드 변경은 다음 세션부터 적용됩니다." else "설정을 저장했습니다."
+        message = saveError ?: if (live) "설정을 저장했습니다. 모델·보이스·화면 전송 모드 변경은 다음 세션부터 적용됩니다." else "설정을 저장했습니다."
         show(Page.HOME)
     }
 
@@ -551,7 +557,7 @@ class MainActivity : ComponentActivity() {
         if (page != Page.HOME || live || pendingStart) return
         offerWidget = false
         message = ""
-        if (!settings.hasApiKey()) return show(Page.KEY)
+        if (!canStart()) return show(Page.KEY)
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
         refresh()
@@ -576,11 +582,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession(projection: Intent?) {
-        if (!settings.hasApiKey() || live) return
+        if (!canStart() || live) return
         if (!connected) {
             message = getString(R.string.controls_timeout)
             refresh()
             return
+        }
+        if (projection == null) {
+            message = "화면 캡처 권한이 거부되어 접근성 스크린샷으로 대신 봅니다."
         }
         val intent = Intent(this, SkydiveForeground::class.java)
         if (projection != null) intent.putExtra("projection", projection)

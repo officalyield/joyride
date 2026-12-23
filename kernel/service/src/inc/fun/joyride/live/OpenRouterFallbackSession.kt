@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Easter-egg fallback for users without Gemini access: OpenRouter **:free** vision models.
  *
- *  - Auto-picks the smartest :free image model (audio+image preferred) via OpenRouterFreePicker.
+ *  - Auto-picks the :free vision model by priority speed > intelligence > audio > live via OpenRouterFreePicker.
  *  - Shared fast path with the Gemini lane: the exact same warm MediaProjection buffer, On-Demand Burst
  *    Vision gate, compact #N AX tree, SafetyGate + overlays (through the same toolRunner).
  *  - Persistent OkHttp HTTP/2 client, SSE streaming (`stream: true`) for low first-token latency,
@@ -92,7 +92,7 @@ internal class OpenRouterFallbackSession(
 
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    @Volatile private var ttsReady = false
     private var utteranceSeq = 0
     private val modelsById = HashMap<String, OpenRouterModel>()
     private var failover: OpenRouterFreePicker.Failover = OpenRouterFreePicker.Failover(OpenRouterFreePicker.CURATED_FALLBACK)
@@ -197,12 +197,17 @@ internal class OpenRouterFallbackSession(
         } catch (e: Exception) {
             Log.w(TAG, "OpenRouter mic capture unavailable: " + e.javaClass.simpleName)
             recording = false
+            runCatching { recorder?.release() }
+            recorder = null
         }
     }
 
     private fun stopRecording() {
         recording = false
         runCatching { recorder?.stop() }
+        // Let the reader thread leave read() before releasing the native AudioRecord.
+        runCatching { recordThread?.join(400L) }
+        recordThread = null
         runCatching { recorder?.release() }
         recorder = null
     }
@@ -545,6 +550,12 @@ internal class OpenRouterFallbackSession(
                     } else {
                         val raw = response.body?.string().orEmpty()
                         OpenRouterFreePicker.parseCompletion(runCatching { JSONObject(raw) }.getOrElse { JSONObject() })
+                    }
+                    if (turn.content.isBlank() && turn.toolCalls.isEmpty()) {
+                        // A 200 with an empty completion (:free model hiccup) behaves like a failure: fail over.
+                        failover.markFailure(modelId, 503, SystemClock.uptimeMillis())
+                        Log.w(TAG, "OpenRouter $modelId -> empty completion, failing over")
+                        return@use
                     }
                     failover.markSuccess(modelId)
                     if (currentModelId != modelId || currentModelAudio != (info?.hasAudio ?: false)) {

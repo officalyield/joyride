@@ -54,9 +54,10 @@ object OpenRouterAudio {
 
     /** Wraps raw little-endian PCM16 mono in a standard 44-byte RIFF/WAVE header. */
     fun wavFromPcm16(pcm: ByteArray, sampleRate: Int = SAMPLE_RATE, channels: Int = 1): ByteArray {
-        val dataSize = pcm.size
-        val byteRate = sampleRate * channels * BYTES_PER_SAMPLE
         val blockAlign = channels * BYTES_PER_SAMPLE
+        // A PCM16 frame is 2 bytes: drop a trailing odd byte so the data chunk stays frame-aligned.
+        val dataSize = pcm.size - (pcm.size % blockAlign)
+        val byteRate = sampleRate * blockAlign
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray(Charsets.US_ASCII))
             putInt(36 + dataSize)
@@ -72,7 +73,7 @@ object OpenRouterAudio {
             put("data".toByteArray(Charsets.US_ASCII))
             putInt(dataSize)
         }.array()
-        return header + pcm
+        return if (dataSize == pcm.size) header + pcm else header + pcm.copyOfRange(0, dataSize)
     }
 
     fun wavBase64(pcm: ByteArray, sampleRate: Int = SAMPLE_RATE): String =

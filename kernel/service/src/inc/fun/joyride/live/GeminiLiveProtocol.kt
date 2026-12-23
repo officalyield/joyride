@@ -43,8 +43,15 @@ object GeminiLiveProtocol {
     const val DATA_CHANNEL_LABEL = "events"
     const val VIDEO_MIME = "image/jpeg"
 
-    /** 64 KiB SCTP message cap minus JSON/base64 overhead → keep raw JPEGs under ~48 KiB on the DataChannel. */
-    const val MAX_DATACHANNEL_JPEG_BYTES = 48 * 1024
+    /** SCTP DataChannel message cap minus headroom (64 KiB − 1 KiB). */
+    const val MAX_DATACHANNEL_MESSAGE_BYTES = 64 * 1024 - 1024
+
+    /**
+     * Raw JPEG cap derived from the DataChannel message cap: base64 inflates 3→4 bytes, and the JSON
+     * envelope (`input.video.append` + optional stream_id) is reserved 256 bytes. 48 KiB raw would
+     * become 65,536 base64 chars and overflow the 64 KiB SCTP limit, so derive it instead (~47 KiB).
+     */
+    const val MAX_DATACHANNEL_JPEG_BYTES = ((MAX_DATACHANNEL_MESSAGE_BYTES - 256) / 4) * 3
 
     val THINKING_LEVELS = listOf("minimal", "low", "medium", "high")
     val DUPLEX_THINKING_LEVELS = listOf("low", "medium", "high")
@@ -264,7 +271,7 @@ object GeminiLiveProtocol {
                 val callId = obj.optString("call_id", "")
                 val name = obj.optString("name", "")
                 if (callId.isBlank() || name.isBlank()) null
-                else ServerEvent.FunctionCall(callId, name, obj.optJSONObject("arguments") ?: JSONObject())
+                else ServerEvent.FunctionCall(callId, name, parseArguments(obj))
             }
             "error" -> {
                 val error = obj.optJSONObject("error") ?: obj
@@ -275,6 +282,16 @@ object GeminiLiveProtocol {
             }
             else -> null // output.audio.*, step.*, usage_update, interaction.created, media.* are ignored over WebRTC
         }
+    }
+
+    /** Function-call arguments may arrive as an object or as a JSON-encoded string; tolerate both. */
+    private fun parseArguments(obj: JSONObject): JSONObject {
+        obj.optJSONObject("arguments")?.let { return it }
+        val raw = obj.optString("arguments", "").trim()
+        if (raw.startsWith("{")) {
+            runCatching { JSONObject(raw) }.getOrNull()?.let { return it }
+        }
+        return JSONObject()
     }
 
     // ---- Transcripts --------------------------------------------------------------------
@@ -322,12 +339,12 @@ object GeminiLiveProtocol {
     // ---- Errors -------------------------------------------------------------------------
 
     fun httpErrorFor(status: Int, model: String): String = when (status) {
-        400 -> "요청이 거부되었습니다. 모델($model)·보이스·설정을 확인하세요. (HTTP 400)"
-        401, 403 -> "API 키가 올바르지 않거나 Live Interactions 권한이 없습니다. Gemini API 유료 등급 키인지 확인하세요. (HTTP $status)"
-        404 -> "모델 '$model' 또는 세션을 찾을 수 없습니다. (HTTP 404)"
-        429 -> "Gemini API 할당량/속도 제한을 초과했습니다. 잠시 후 다시 시도하세요. (HTTP 429)"
+        400 -> "요청이 거부되었습니다. 모델($model)·보이스·설정을 확인한 뒤 다시 시도하세요. (HTTP 400)"
+        401, 403 -> "API 키가 올바르지 않거나 Live Interactions 권한이 없습니다. Settings → API 키 변경에서 Gemini API 유료 등급 키를 다시 입력하세요. (HTTP $status)"
+        404 -> "모델 '$model' 또는 세션을 찾을 수 없습니다. Settings에서 모델을 Gemini Live 1로 다시 고르세요. (HTTP 404)"
+        429 -> "Gemini API 할당량/속도 제한을 초과했습니다. 1~2분 뒤 다시 말하거나 Settings에서 OpenRouter :free 폴백을 켜세요. (HTTP 429)"
         in 500..599 -> "Gemini 서버 오류가 발생했습니다. 잠시 후 다시 시도하세요. (HTTP $status)"
-        else -> "Gemini Live 연결에 실패했습니다. (HTTP $status)"
+        else -> "Gemini Live 연결에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요. (HTTP $status)"
     }
 
     fun serverErrorFor(code: String, message: String): String {
@@ -338,10 +355,10 @@ object GeminiLiveProtocol {
             c.contains("invalid_argument") || c.contains("invalid") ->
                 "요청이 올바르지 않습니다. 모델·보이스·도구 설정을 확인하세요."
             c.contains("permission") || c.contains("unauthenticated") || c.contains("api_key") || c.contains("forbidden") ->
-                "API 키 권한을 확인하세요. Live Interactions는 유료 등급 키가 필요합니다."
-            c.contains("not_found") -> "세션 또는 모델을 찾을 수 없습니다."
+                "API 키 권한을 확인하세요. Live Interactions는 유료 등급 키가 필요합니다. Settings → API 키 변경에서 키를 다시 입력하세요."
+            c.contains("not_found") -> "세션 또는 모델을 찾을 수 없습니다. Settings에서 모델을 다시 고르세요."
             else -> if (message.isNotBlank()) "Gemini Live 오류: ${message.take(140)}"
-            else "Gemini Live 오류가 발생했습니다 (${code.ifBlank { "unknown" }})."
+            else "Gemini Live 오류가 발생했습니다 (${code.ifBlank { "unknown" }}). 다시 말해 보세요."
         }
     }
 }

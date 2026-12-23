@@ -33,12 +33,12 @@
   - 작업 중(`function_call`) → UI 변경 도구 실행 후 스마트 정착 폴링(최소 90ms, 최대 600ms, 조용 70ms) → **액션당 1프레임**, 프레임 해시(`FrameHash` 16×16 luma)로 동일 화면이면 생략
   - `refresh_screen` → 강제 1프레임, `wait_ms` → 화면이 바뀐 경우에만 1프레임
   - `interaction.status_update → idle` + 대기 중 `function_call` 없음 → 즉시 **0 FPS** 복귀
-- JPEG은 640/768/1024px · q60~72 프로필(Eco/Balanced/Turbo) + 품질→해상도 자동 강하로 **48 KiB 이하** 보장(64 KiB SCTP 한도).
+- JPEG은 640/768/1024px · q60~72 프로필(Eco/Balanced/Turbo) + 품질→해상도 자동 강하로 **DataChannel 64 KiB SCTP 한도 이하**(base64 팽창·JSON 봉투까지 계산해 raw 약 47 KiB)를 보장.
 - 설정에서 `Continuous 1 FPS`(유료 등급용 옵션)로 전환 가능. 기본값은 `On-Demand 절약`.
 - 홈/옵션 메뉴에 **전송한 화면 프레임 수**(`framesSent`)를 표시해 얼마나 아꼈는지 확인 가능.
 
 ### 3. 빠르고 정확한 제어 코어 (원본 Skydive 초월 목표)
-- **컴팩트 AX 트리**: `#N [Role] "text" (cx,cy) [flags]` — 0..1000 정규화 좌표, 중복 제거, 컨테이너 제외, `#id` 정확 탭. 모든 도구 응답에 최신 AX 상태 포함(`tree_changed` + `CompactAxTree.NO_CHANGE`).
+- **컴팩트 AX 트리**: `#N [Role] "text" (cx,cy) [flags]` — 0..1000 정규화 좌표, 중복 제거, 컨테이너 제외, `#id` 정확 탭(가장 작은 클릭 가능 노드의 `ACTION_CLICK` 우선 → 실패 시 같은 좌표의 `dispatchGesture` 탭 70 ms 폴백). 모든 도구 응답에 최신 AX 상태 포함(`tree_changed` + `CompactAxTree.NO_CHANGE`, 앱 전환 시 `before_package → after_package`).
 - **스마트 UI 정착 폴링**: `windowContentChanged`/`viewScrolled` 이벤트 + contentVersion 추적, 내용이 바뀌고 조용해지는 즉시 종료(고정 2초 슬립 없음, 최소 90ms 플로어, 최대 600ms).
 - **안전 게이트 (`SafetyGate.kt`, 온디바이스 강제)**:
   - 비밀번호/PIN/OTP/CVC/카드번호 필드(`inputType 0x81/0x91/0xe1/0x12`, 힌트·viewId·password 플래그)에는 `type_text` **무조건 차단**.
@@ -50,7 +50,11 @@
 - **암호화된 OpenRouter API 키** 입력 + `그지 폴백 사용` 스위치 + **`다시 고르기 / 테스트`** 버튼.
 - **`OpenRouterFreePicker.kt`**:
   - `https://openrouter.ai/api/v1/models`를 동적 조회(10분 캐시, 오프라인 시 큐레이션 목록).
-  - `:free`(또는 prompt·completion 가격 $0) **이미지 입력 가능** 모델만 후보 → **오디오+이미지 모델에 +1000 강한 가중치**, 파라미터 수(예: 72B), 플래그십 계열(gemini/gpt/claude/deepseek/qwen/llama…), reasoning 키워드, 네이티브 도구 지원, 컨텍스트 길이, 최신성으로 점수화 → 최고점 자동 선택.
+  - `:free`(또는 prompt·completion 가격 $0) + **이미지 입력 가능(비전)** 이 필수 기본 필터. 그 위에서 **속도 > 지능 > audio > live** 우선순위의 자리값 티어 점수로 자동 선택: `점수 = 속도(0..99)×10,000 + 지능(0..99)×100 + audio(0..9)×10 + live(0..9)` → 상위 티어 1점이 하위 티어 전체를 항상 이깁니다.
+    - **1 속도**: `flash/lite/mini/nano/instant/turbo/fast/haiku/small/tiny/micro…` 이름 토큰(단어 경계 매칭이라 `gemini`는 `mini`로 오인하지 않음), 작은 파라미터 티어(≤8B·≤15B·≤30B), 저지연·고처리량 힌트 가점 / `pro·max·ultra·opus·thinking·reasoning·r1·o1~o4`·70B 초과는 감점.
+    - **2 지능**: 모델 패밀리(gemini/gpt/claude/deepseek/qwen/llama…), 파라미터 티어, reasoning 키워드, 플래그십 토큰, 네이티브 도구 지원, 컨텍스트 길이, 최신성.
+    - **3 audio**: 네이티브 audio 입력(+6)·출력(+3) 모달리티.
+    - **4 live**: `live/realtime/duplex/omni/native-audio/streaming` 힌트(이름·설명).
   - UI에 **현재 자동 선택된 모델** · 점수 · 온/오프라인 출처 표시.
 - **`OpenRouterFallbackSession.kt`** (토글 시에만 활성):
   - 동일한 **웜 MediaProjection 버퍼 + On-Demand Burst Vision 게이트 + 컴팩트 AX 트리 + `SafetyGate` + Joyride 오버레이**를 그대로 공유.
@@ -83,7 +87,7 @@ joyride-gemini-live/
 │  │  ├─ CompactAxTree.kt / CoordinateMapper.kt / AccessibilityAxReader.kt
 │  │  ├─ SafetyGate.kt                    # 비밀번호/OTP 입력 차단 + 위험 동작 물리 확인
 │  │  ├─ OnDemandVision.kt                # OnDemandVisionGate 상태머신 + FrameHash
-│  │  ├─ OnDemandScreenCapture.kt         # 웜 MediaProjection 버퍼 + takeScreenshot 폴백 + JPEG<48KiB
+│  │  ├─ OnDemandScreenCapture.kt         # 웜 MediaProjection 버퍼 + takeScreenshot 폴백 + JPEG<48KiB(자동 계산)
 │  │  ├─ VisionProfile.kt                 # VisionMode(ON_DEMAND/CONTINUOUS), VisionProfile(Eco/Balanced/Turbo)
 │  │  ├─ OpenRouterFreePicker.kt          # :free 비전 모델 파싱·랭킹·페일오버·SSE 스트림 누적기
 │  │  ├─ OpenRouterAudio.kt               # PCM16 링버퍼 + WAV 인코더 + 멀티모달 파트

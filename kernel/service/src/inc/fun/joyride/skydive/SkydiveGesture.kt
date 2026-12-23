@@ -61,11 +61,13 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
     private fun at(x: Float, y: Float) = Path().apply { moveTo(x, y) }
 
     fun apply(method: String, p: JSONObject, width: Int, height: Int, done: (Boolean) -> Unit) {
+        if (width <= 0 || height <= 0 || screen.width() <= 0 || screen.height() <= 0) return done(false)
         val sx = screen.width().toFloat() / width
         val sy = screen.height().toFloat() / height
-        val x = p.optInt("x", p.optInt("from_x", -1)) * sx
-        val y = p.optInt("y", p.optInt("from_y", -1)) * sy
-        if (!screen.contains(x.toInt(), y.toInt())) return done(false)
+        val maxX = (screen.width() - 1).toFloat()
+        val maxY = (screen.height() - 1).toFloat()
+        val x = (p.optInt("x", p.optInt("from_x", -1)) * sx).coerceIn(0f, maxX)
+        val y = (p.optInt("y", p.optInt("from_y", -1)) * sy).coerceIn(0f, maxY)
         val phase = p.optString("phase")
         val id = p.optLong("gesture_id", -1)
         val touch = held
@@ -75,8 +77,9 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
         overlay.point(x, y, method == "click" || phase == "down" || (method == "drag" && phase.isEmpty()))
         when (method) {
             "skydive_cursor" -> done(true)
+            // A 45 ms tap can be dropped by some apps; 70 ms reads reliably as a real finger tap.
             "click" -> dispatch(StrokeDescription(at(x, y), 0,
-                if (p.optString("mouse_button") == "right") 600 else 45), done)
+                if (p.optString("mouse_button") == "right") 600 else 70), done)
             "drag" -> when (phase) {
                 "down" -> {
                     lastId = id
@@ -97,8 +100,8 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
                 }
                 "up" -> if (touch != null && touch.x == x && touch.y == y) touch.release(done) else done(false)
                 "" -> {
-                    val endX = p.getInt("to_x") * sx
-                    val endY = p.getInt("to_y") * sy
+                    val endX = (p.getInt("to_x") * sx).coerceIn(0f, maxX)
+                    val endY = (p.getInt("to_y") * sy).coerceIn(0f, maxY)
                     val path = at(x, y).apply { lineTo(endX, endY) }
                     overlay.point(endX, endY, false, 200)
                     dispatch(StrokeDescription(path, 0, 200), done)

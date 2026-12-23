@@ -43,8 +43,13 @@ internal class GeminiLiveToolExecutor(
 
     interface Callbacks {
         fun onSnapshot(snapshot: AxSnapshot?)
-        /** Called on the tool worker; blocks briefly until the gated frame is sent (or skipped). [force] bypasses dedupe (refresh_screen). */
-        fun onCaptureFrame(force: Boolean)
+        /**
+         * Starts the gated warm-frame capture on the vision thread WITHOUT blocking, so the AX tree read
+         * on this tool thread overlaps the JPEG encode. Returns null when no vision pipeline is attached.
+         */
+        fun startCaptureFrame(force: Boolean): OnDemandScreenCapture.FrameCapture?
+        /** Blocks (on the tool worker) until the capture started by [startCaptureFrame] settled. */
+        fun awaitCaptureFrame(capture: OnDemandScreenCapture.FrameCapture?)
         fun onStatus(text: String)
         fun axOverlayEnabled(): Boolean
     }
@@ -154,16 +159,27 @@ internal class GeminiLiveToolExecutor(
         val before = snapshot()
         val node = before?.node(id)
             ?: return error("not_found", "최신 UI 트리에서 #$id 요소를 찾을 수 없습니다. refresh_screen으로 새 트리를 받으세요.")
+        val w = screen.width().coerceAtLeast(1)
+        val h = screen.height().coerceAtLeast(1)
+        // AX bounds can extend past the screen edge; clamp the center so the gesture is never rejected.
+        val cx = node.centerX.coerceIn(0, w - 1)
+        val cy = node.centerY.coerceIn(0, h - 1)
         val version = ax.contentVersion
-        if (!clickAt(node.centerX, node.centerY)) {
+        overlays.point(cx.toFloat(), cy.toFloat(), press = true, travelMs = 120)
+        // Prefer the accessibility ACTION_CLICK of the smallest clickable node at the center; nodes that
+        // reject it (custom-drawn, games, some WebViews/Compose) fall back to a real dispatchGesture tap.
+        val actionClicked = runCatching { ax.clickAt(cx, cy) }.getOrDefault(false)
+        val clicked = actionClicked || clickAt(cx, cy)
+        if (!clicked) {
             return error("tap_failed", "터치를 보낼 수 없습니다. 화면이 잠겨 있거나 다른 창이 막고 있을 수 있습니다.")
         }
         val waited = waitForUiSettle(version)
         return respond(
-            "Tapped #$id ${node.role} \"${CompactAxTree.sanitize(node.label, 40)}\"",
+            "Tapped #$id ${node.role} \"${CompactAxTree.sanitize(node.label, 40)}\"" +
+                (if (actionClicked) " (click action)" else " (touch)"),
             before,
             waited,
-            extra = JSONObject().put("waited_ms", waited),
+            extra = JSONObject().put("waited_ms", waited).put("via", if (actionClicked) "action_click" else "gesture"),
         )
     }
 
@@ -241,10 +257,10 @@ internal class GeminiLiveToolExecutor(
         val duration = (200 + 70 * amount).toInt().coerceIn(200, 1000).toLong()
         val before = snapshot()
         val version = ax.contentVersion
-        val startX = sx.toInt().coerceIn(0, screen.width() - 1)
-        val startY = sy.toInt().coerceIn(0, screen.height() - 1)
-        val endX = ex.toInt().coerceIn(0, screen.width() - 1)
-        val endY = ey.toInt().coerceIn(0, screen.height() - 1)
+        val startX = sx.toInt().coerceIn(0, (screen.width() - 1).coerceAtLeast(0))
+        val startY = sy.toInt().coerceIn(0, (screen.height() - 1).coerceAtLeast(0))
+        val endX = ex.toInt().coerceIn(0, (screen.width() - 1).coerceAtLeast(0))
+        val endY = ey.toInt().coerceIn(0, (screen.height() - 1).coerceAtLeast(0))
         overlays.point(startX.toFloat(), startY.toFloat(), press = true, travelMs = 50)
         overlays.point(endX.toFloat(), endY.toFloat(), press = false, travelMs = duration)
         val path = Path().apply {
@@ -457,8 +473,9 @@ internal class GeminiLiveToolExecutor(
 
     private fun refreshScreen(): JSONObject {
         val before = latest
+        val capture = callbacks.startCaptureFrame(true)
         val snap = snapshot(force = true)
-        callbacks.onCaptureFrame(true)
+        callbacks.awaitCaptureFrame(capture)
         callbacks.onSnapshot(snap)
         val changed = before?.fingerprint != snap?.fingerprint
         val state = JSONObject()
@@ -489,10 +506,11 @@ internal class GeminiLiveToolExecutor(
             }
         }
         val waited = SystemClock.uptimeMillis() - start
+        val capture = if (ax.contentVersion != startVersion) callbacks.startCaptureFrame(false) else null
         val snap = snapshot(force = true)
+        callbacks.awaitCaptureFrame(capture)
         callbacks.onSnapshot(snap)
         val changed = before?.fingerprint != snap?.fingerprint
-        if (changed) callbacks.onCaptureFrame(false)
         val state = JSONObject().put("tree_changed", changed)
             .put("ax", if (changed && snap != null) snap.text else CompactAxTree.NO_CHANGE)
         return JSONObject().put("ok", true)
@@ -502,6 +520,15 @@ internal class GeminiLiveToolExecutor(
 
     // ---- Plumbing ----------------------------------------------------------------------
 
+    /** Human/model-readable before→after delta: app switch or screen change caused by the action. */
+    private fun actionDelta(before: AxSnapshot?, after: AxSnapshot?, changed: Boolean): String {
+        val from = before?.packageName
+        val to = after?.packageName
+        if (from != null && to != null && from != to) return " · 앱 전환: $from → $to"
+        if (changed) return " · 화면 변경됨"
+        return " · 화면 변화 없음"
+    }
+
     private fun respond(
         summary: String,
         before: AxSnapshot?,
@@ -509,11 +536,22 @@ internal class GeminiLiveToolExecutor(
         alwaysIncludeAx: Boolean = false,
         extra: JSONObject? = null,
     ): JSONObject {
+        // Overlap the JPEG encode on the vision thread with the AX tree read on this tool thread.
+        val capture = callbacks.startCaptureFrame(false)
         val snap = snapshot(force = true)
-        callbacks.onCaptureFrame(false)
+        callbacks.awaitCaptureFrame(capture)
         callbacks.onSnapshot(snap)
         val changed = before?.fingerprint != snap?.fingerprint
-        val result = JSONObject().put("ok", true).put("result", summary).put("waited_ms", waitedMs)
+        val fromPkg = before?.packageName
+        val toPkg = snap?.packageName
+        val switched = fromPkg != null && toPkg != null && fromPkg != toPkg
+        val result = JSONObject().put("ok", true)
+            .put("result", summary + actionDelta(before, snap, changed))
+            .put("waited_ms", waitedMs)
+            .put("screen_changed", changed)
+            .put("app_switched", switched)
+        if (fromPkg != null) result.put("before_package", fromPkg)
+        if (toPkg != null) result.put("after_package", toPkg)
         if (extra != null) {
             val keys = extra.keys()
             while (keys.hasNext()) {
@@ -536,10 +574,16 @@ internal class GeminiLiveToolExecutor(
     private fun error(code: String, message: String): JSONObject =
         JSONObject().put("ok", false).put("error", code).put("message", message)
 
-    /** 1:1 screen-coordinate tap through Joyride's pointer animation + 45 ms gesture. */
+    /** 1:1 screen-coordinate tap through Joyride's pointer animation + 70 ms gesture (always on main). */
     private fun clickAt(px: Int, py: Int): Boolean {
-        val params = JSONObject().put("x", px).put("y", py)
-        return awaitGesture { done -> gesture.apply("click", params, screen.width(), screen.height(), done) }
+        if (screen.width() <= 0 || screen.height() <= 0) return false
+        val x = px.coerceIn(0, screen.width() - 1)
+        val y = py.coerceIn(0, screen.height() - 1)
+        val params = JSONObject().put("x", x).put("y", y)
+        return awaitGesture { done ->
+            // SkydiveGesture/pointer touch views and animators: must run on the main looper thread.
+            main.post { gesture.apply("click", params, screen.width(), screen.height(), done) }
+        }
     }
 
     private fun awaitGesture(start: ((Boolean) -> Unit) -> Unit): Boolean {

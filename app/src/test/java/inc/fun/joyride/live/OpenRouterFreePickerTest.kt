@@ -71,41 +71,80 @@ class OpenRouterFreePickerTest {
         assertNull(OpenRouterFreePicker.parseModel(JSONObject().put("id", "")))
     }
 
-    @Test fun rankKeepsOnlyFreeVisionModelsAndPrefersAudioImage() {
+    @Test fun rankKeepsOnlyFreeVisionModelsAndPrioritizesSpeedOverAudio() {
         val ranked = OpenRouterFreePicker.rank(OpenRouterFreePicker.parseModels(modelsJson))
         assertTrue(ranked.none { it.id == "paid/vision-pro" })
         assertTrue(ranked.none { it.id == "text-only:free" })
         assertEquals(5, ranked.size)
-        // audio+image model wins (1000+ bonus) over vision-only models.
-        assertTrue(ranked.first().isAudioVision)
-        assertEquals("google/gemini-2.5-pro:free", ranked.first().id)
+        // Priority 1 is speed: the fast Flash vision model beats the slow audio+image Pro model.
+        assertEquals("google/gemini-2.0-flash-exp:free", ranked.first().id)
+        assertEquals("meta-llama/llama-3.2-11b-vision-instruct:free", ranked[1].id)
+        // Priority 2 (intelligence) beats priority 3 (audio) when speed is equal.
+        assertTrue(
+            ranked.indexOfFirst { it.id == "qwen/qwen2.5-vl-72b-instruct:free" } <
+                ranked.indexOfFirst { it.id == "google/gemini-2.5-pro:free" },
+        )
         val best = OpenRouterFreePicker.pickBest(OpenRouterFreePicker.parseModels(modelsJson))!!
-        assertEquals("google/gemini-2.5-pro:free", best.id)
+        assertEquals("google/gemini-2.0-flash-exp:free", best.id)
     }
 
-    @Test fun rankingOrderPrefersLargerAndNewerModelsAmongVisionOnly() {
-        val older = OpenRouterFreePicker.parseModel(
-            model("a/small-vision-7b:free", "Small Vision 7B", listOf("text", "image"), context = 8_000, created = 1_735_689_600L),
+    @Test fun strictPrioritySpeedThenIntelligenceThenAudioThenLive() {
+        // Place-value tiers: one point of a higher priority outweighs every lower tier combined.
+        val intelMax = OpenRouterFreePicker.INTELLIGENCE_MAX * OpenRouterFreePicker.INTELLIGENCE_UNIT
+        val audioMax = OpenRouterFreePicker.AUDIO_MAX * OpenRouterFreePicker.AUDIO_UNIT
+        val liveMax = OpenRouterFreePicker.LIVE_MAX * OpenRouterFreePicker.LIVE_UNIT
+        assertTrue(OpenRouterFreePicker.SPEED_UNIT > intelMax + audioMax + liveMax)
+        assertTrue(OpenRouterFreePicker.INTELLIGENCE_UNIT > audioMax + liveMax)
+        assertTrue(OpenRouterFreePicker.AUDIO_UNIT > liveMax)
+
+        // 1 speed: a small fast model beats a slow, smarter, audio-capable 72B model.
+        val big = OpenRouterFreePicker.parseModel(
+            model("a/big-vision-72b:free", "Big Vision 72B", listOf("text", "image", "audio"), context = 128_000),
         )!!
-        val newer = OpenRouterFreePicker.parseModel(
-            model("a/big-vision-72b:free", "Big Vision 72B", listOf("text", "image"), context = 128_000, created = 1_762_000_000L),
+        val smallFast = OpenRouterFreePicker.parseModel(
+            model("a/small-vision-7b:free", "Small Vision 7B", listOf("text", "image"), context = 16_000),
         )!!
-        val thinking = OpenRouterFreePicker.parseModel(
-            model("a/thinker-vision-32b-thinking:free", "Thinker 32B Thinking", listOf("text", "image"), context = 64_000, created = 1_759_000_000L),
+        assertTrue(smallFast.score > big.score)
+
+        // "gemini" must never be mistaken for the "mini" speed token.
+        val geminiName = "a/gemini-3-27b:free gemini 3 27b"
+        val plainName = "a/plain-27b:free plain 27b"
+        assertEquals(
+            OpenRouterFreePicker.speedScore(plainName, plainName, 27.0),
+            OpenRouterFreePicker.speedScore(geminiName, geminiName, 27.0),
+        )
+
+        // 2 intelligence: equal speed -> smarter family wins over a plain one.
+        val smart = OpenRouterFreePicker.parseModel(model("a/gemini-3-27b:free", "Gemini 3 27B", context = 128_000))!!
+        val plain = OpenRouterFreePicker.parseModel(model("a/plain-27b:free", "Plain 27B", context = 128_000))!!
+        assertTrue(smart.score > plain.score)
+
+        // 3 audio: equal speed + intelligence -> native audio input wins.
+        val audio = OpenRouterFreePicker.parseModel(
+            model("a/plain-27b-audio:free", "Plain 27B Audio", listOf("text", "image", "audio"), context = 128_000),
         )!!
-        val ranked = OpenRouterFreePicker.rank(listOf(older, newer, thinking))
-        assertEquals(older.id, ranked.last().id)
-        assertTrue(ranked.indexOfFirst { it.id == newer.id } < ranked.indexOfFirst { it.id == older.id })
-        assertTrue(newer.score > older.score)
+        assertEquals(plain.score + OpenRouterFreePicker.audioScore(listOf("text", "image", "audio")) * OpenRouterFreePicker.AUDIO_UNIT, audio.score)
+        assertTrue(audio.score > plain.score)
+
+        // 4 live: equal speed + intelligence + audio -> live/realtime hint wins.
+        val live = OpenRouterFreePicker.parseModel(
+            model("a/plain-27b-realtime:free", "Plain 27B Realtime", context = 128_000),
+        )!!
+        assertTrue(live.score > plain.score)
+        assertEquals(
+            plain.score + OpenRouterFreePicker.liveScore("a/plain-27b-realtime:free plain 27b realtime") * OpenRouterFreePicker.LIVE_UNIT,
+            live.score,
+        )
     }
 
     @Test fun offlineFallbackUsesCuratedListWhenLiveListIsEmpty() {
         val best = OpenRouterFreePicker.pickBest(emptyList())!!
         assertTrue(best.isFree && best.hasImage)
-        assertTrue(OpenRouterFreePicker.rank(OpenRouterFreePicker.CURATED_FALLBACK).isNotEmpty())
+        val curated = OpenRouterFreePicker.rank(OpenRouterFreePicker.CURATED_FALLBACK)
+        assertTrue(curated.isNotEmpty())
+        assertTrue(curated.all { it.isFree && it.isVision })
         assertNotNull(OpenRouterFreePicker.pickBest(OpenRouterFreePicker.parseModelsJson("{not json")))
-        // Curated list puts an audio+image model first when offline.
-        assertTrue(OpenRouterFreePicker.rank(OpenRouterFreePicker.CURATED_FALLBACK).first().hasAudio)
+        assertNotNull(curated.firstOrNull { it.hasAudio })
     }
 
     @Test fun failoverCooldownMovesToNextRankedModelImmediately() {
