@@ -4,7 +4,10 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.StatusBarManager
-import android.content.*
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.ContentResolver
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -15,34 +18,48 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.view.*
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.DecelerateInterpolator
-import android.widget.*
+import android.widget.FrameLayout
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
-import androidx.browser.auth.AuthTabIntent
-import androidx.browser.customtabs.CustomTabsClient
-import inc.`fun`.joyride.art.*
+import inc.`fun`.joyride.art.GeminiSettingsView
+import inc.`fun`.joyride.art.HomeView
+import inc.`fun`.joyride.art.KeySetupView
+import inc.`fun`.joyride.art.LiveUiSettings
+import inc.`fun`.joyride.live.OpenRouterFreePicker
+import inc.`fun`.joyride.art.SetupView
+import inc.`fun`.joyride.art.WelcomeView
+import inc.`fun`.joyride.live.GeminiLiveConnectionProbe
+import inc.`fun`.joyride.live.GeminiLiveSettings
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
-import java.net.UnknownHostException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    // Only the state-checked loopback request can authenticate the user.
-    private val authTab = AuthTabIntent.registerActivityResultLauncher(this) { result ->
-        if (result.resultCode == AuthTabIntent.RESULT_CANCELED) cancelCallback?.invoke()
-    }
-    private enum class Page { WELCOME, SIGN_IN, ACCESS, HOME }
-    private val login by lazy { ChatLogin(applicationContext) }
+    private enum class Page { WELCOME, KEY, ACCESS, HOME, SETTINGS }
+    private enum class AccessStep { INTRO, GUIDE, RETRY }
+
+    private val settings by lazy { GeminiLiveSettings(applicationContext) }
     private val setup by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     private val live get() = SkydiveForeground.active != null
     private val connected get() = SkydiveWindows.instance != null
@@ -59,15 +76,17 @@ class MainActivity : ComponentActivity() {
     private val current get() = pages.getChildAt(pages.childCount - 1)
     private lateinit var page: Page
     private var unwrapped = false
-    private var awaitingLogin = false
-    private enum class AccessStep { INTRO, GUIDE, RETRY }
     private var accessStep = AccessStep.INTRO
-    private var accessDenied = false
     private var widgetStart = false
     private var offerWidget = false
     private var pendingStart = false
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
+    private var keyReturn: Page = Page.WELCOME
+    private var keyEditing = false
+    private var keyBusy = false
+    private var settingsView: GeminiSettingsView? = null
+    private var openRouterBusy = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -75,9 +94,11 @@ class MainActivity : ComponentActivity() {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             setOnApplyWindowInsetsListener { v, insets ->
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or
-                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-                val pad = ((windowManager.currentWindowMetrics.bounds.width() - safe.left - safe.right - dp(520)) / 2).coerceAtLeast(0)
+                val safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
+                )
+                val pad = ((windowManager.currentWindowMetrics.bounds.width() - safe.left - safe.right - dp(520)) / 2)
+                    .coerceAtLeast(0)
                 v.setPadding(safe.left + pad, safe.top, safe.right + pad, safe.bottom)
                 insets
             }
@@ -86,54 +107,76 @@ class MainActivity : ComponentActivity() {
         container.addView(pages, MATCH_PARENT, MATCH_PARENT)
         setContentView(container)
         unwrapped = state?.getBoolean("unwrapped") == true
-        awaitingLogin = state?.getBoolean("awaitingLogin") ?: signing
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
         pendingStart = state?.getBoolean("pendingStart") == true
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
-        accessDenied = state?.getBoolean("accessDenied") == true
         widgetStart = state?.getBoolean("widgetStart") ?: isWidgetStart(intent)
+        keyReturn = state?.getString("keyReturn")?.let(Page::valueOf) ?: Page.WELCOME
+        keyEditing = state?.getBoolean("keyEditing") ?: false
+        keyBusy = state?.getBoolean("keyBusy") ?: false
         val saved = state?.getString("page")?.let(Page::valueOf)
-        show(when {
-            live -> Page.HOME
-            saved != null -> saved
-            !setup.getBoolean("welcomed", false) -> Page.WELCOME
-            !login.signedIn -> Page.SIGN_IN
-            !setup.getBoolean("finished", false) -> Page.ACCESS
-            else -> Page.HOME
-        })
+        show(
+            when {
+                live -> Page.HOME
+                saved != null -> saved
+                !setup.getBoolean("welcomed", false) -> Page.WELCOME
+                !settings.hasApiKey() -> Page.KEY
+                !setup.getBoolean("finished", false) -> Page.ACCESS
+                else -> Page.HOME
+            },
+        )
     }
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
         out.putString("page", page.name)
         out.putBoolean("unwrapped", (current as? WelcomeView)?.unwrapped ?: unwrapped)
-        out.putBoolean("awaitingLogin", awaitingLogin)
         out.putString("accessStep", accessStep.name)
-        out.putBoolean("accessDenied", accessDenied)
         out.putBoolean("widgetStart", widgetStart)
         out.putBoolean("pendingStart", pendingStart)
         out.putLong("controlsDeadline", controlsWait.deadline)
+        out.putString("keyReturn", keyReturn.name)
+        out.putBoolean("keyEditing", keyEditing)
+        out.putBoolean("keyBusy", keyBusy)
     }
+
+    private fun dp(value: Int) = (resources.displayMetrics.density * value).toInt()
 
     private fun show(next: Page, rebuild: Boolean = false) {
         if (::page.isInitialized && page == next && !rebuild) return
         offerWidget = false
         page = next
         val intro = (current as? WelcomeView)?.takeIf {
-            next == Page.SIGN_IN && it.width > 0 && ValueAnimator.areAnimatorsEnabled()
+            next == Page.KEY && it.width > 0 && ValueAnimator.areAnimatorsEnabled()
         }
         if (intro == null) pages.removeAllViews()
-        val screen = when (next) {
+        val screen: View = when (next) {
             Page.WELCOME -> WelcomeView(this, unwrapped) {
                 unwrapped = true
                 setup.edit().putBoolean("welcomed", true).apply()
-                show(Page.SIGN_IN)
+                keyReturn = Page.WELCOME
+                keyEditing = false
+                show(Page.KEY)
             }
-            Page.SIGN_IN -> SetupView(this, false, ::goBack, ::signIn) {}
+            Page.KEY -> KeySetupView(this, ::goBack, ::testKey, ::openApiKeyPage, keyEditing)
             Page.ACCESS -> SetupView(this, true, ::goBack, ::enableAccess, ::skip)
-            Page.HOME -> HomeView(this, {
-                if (live) SkydiveForeground.active?.end() else startVoice()
-            }, ::options) { browse(Uri.parse("https://discord.gg/qYBbGmwBhr")) }
+            Page.HOME -> HomeView(
+                this,
+                { if (live) SkydiveForeground.active?.end() else startVoice() },
+                ::options,
+                ::openSettings,
+            )
+            Page.SETTINGS -> GeminiSettingsView(
+                this,
+                currentUiSettings(),
+                back = { message = ""; show(Page.HOME) },
+                save = ::saveSettings,
+                changeKey = ::changeKey,
+                isLive = live,
+                openRouterModel = settings.openRouterModel.takeIf { it.isNotBlank() },
+                hasOpenRouterKey = settings.hasOpenRouterKey(),
+                onPickOpenRouter = ::pickOpenRouter,
+            ).also { settingsView = it }
         }
         pages.addView(screen, MATCH_PARENT, MATCH_PARENT)
         if (intro != null) {
@@ -146,14 +189,24 @@ class MainActivity : ComponentActivity() {
         }
         container.scrollTo(0, 0)
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
-        if (next == Page.SIGN_IN || next == Page.ACCESS)
+        if (next == Page.KEY || next == Page.ACCESS || next == Page.SETTINGS)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
         refresh()
     }
 
     private fun goBack() {
         when (page) {
-            Page.SIGN_IN -> { unwrapped = true; show(Page.WELCOME) }
+            Page.KEY -> {
+                if (keyBusy) return
+                when (keyReturn) {
+                    Page.SETTINGS -> show(Page.SETTINGS)
+                    Page.HOME -> show(Page.HOME)
+                    else -> {
+                        unwrapped = true
+                        show(Page.WELCOME)
+                    }
+                }
+            }
             Page.ACCESS -> {
                 if (accessStep != AccessStep.INTRO && controlsEnabled) return finishSetup()
                 when (accessStep) {
@@ -162,8 +215,16 @@ class MainActivity : ComponentActivity() {
                         accessStep = AccessStep.INTRO
                         show(Page.ACCESS, rebuild = true)
                     }
-                    AccessStep.INTRO -> if (pendingStart) skip() else show(Page.SIGN_IN)
+                    AccessStep.INTRO -> if (pendingStart) skip() else {
+                        keyEditing = false
+                        keyReturn = Page.WELCOME
+                        show(Page.KEY)
+                    }
                 }
+            }
+            Page.SETTINGS -> {
+                message = ""
+                show(Page.HOME)
             }
             else -> Unit
         }
@@ -172,51 +233,29 @@ class MainActivity : ComponentActivity() {
     private fun refresh() {
         if (page == Page.HOME && denialPending && !live) {
             denialPending = false
-            accessDenied = true
             widgetStart = false
             pendingStart = false
             controlsWait.deadline = 0L
-            awaitingLogin = false
-            signInError = null
             offerWidget = false
         }
-        if (page == Page.SIGN_IN && awaitingLogin && login.signedIn) {
-            awaitingLogin = false
-            return show(Page.ACCESS)
-        }
-        if ((page == Page.ACCESS || page == Page.HOME) && !login.signedIn && !live) {
+        if ((page == Page.HOME || page == Page.ACCESS) && !settings.hasApiKey() && !live) {
             pendingStart = false
             controlsWait.deadline = 0L
-            return show(Page.SIGN_IN)
+            keyEditing = false
+            keyReturn = Page.WELCOME
+            return show(Page.KEY)
         }
         if (page == Page.ACCESS && (accessStep != AccessStep.INTRO || pendingStart) && controlsEnabled) return finishSetup()
         when (val view = current) {
-            is SetupView -> if (page == Page.SIGN_IN) {
-                val title = "I'm powered by ChatGPT"
-                if (finishingLogin) view.show(title, getString(R.string.sharing_notice), "Finishing sign-in…", busy = true)
-                else if (signing) view.show(title, "Finish sign-in in your browser, then return here.",
-                    if (browserUrl == null) "Opening sign-in…" else "Continue sign-in", busy = browserUrl == null)
-                else view.show(title,
-                    signInError ?: getString(R.string.sharing_notice),
-                    if (login.signedIn) "Continue" else "Sign in with ChatGPT")
-            } else {
+            is SetupView -> if (page == Page.ACCESS) {
                 val title = "I can use any app you ask me to"
                 val controls = getString(R.string.controls_name)
                 if (controlsEnabled) view.show(title, "You can turn off $controls in Accessibility at any time.", "Continue")
                 else if (accessStep != AccessStep.INTRO)
                     view.showAccessHelp(accessStep == AccessStep.RETRY, ::openAppInfo, ::showAccessGuide, accessGuide)
-                else view.show(title, getString(R.string.enable_controls, controls),
-                    "Enable app access", canSkip = true)
+                else view.show(title, getString(R.string.enable_controls, controls), "Enable app access", canSkip = true)
             }
             is HomeView -> {
-                if ((accessDenied || awaitingLogin) && !live) {
-                    if (signing || (accessDenied && (!awaitingLogin || signInError != null))) {
-                        return view.showAccount(signing, finishingLogin, browserUrl != null, signInError, ::signIn)
-                    }
-                    message = signInError.orEmpty()
-                    awaitingLogin = false
-                    accessDenied = false
-                }
                 if (controlsWait.deadline != 0L && visible.value === this) {
                     main.removeCallbacks(reconnectTimeout)
                     when (controlsWait.advance(SystemClock.uptimeMillis(), connected, controlsEnabled)) {
@@ -236,6 +275,7 @@ class MainActivity : ComponentActivity() {
                 val status = if (controlsWait.deadline != 0L) getString(R.string.controls_wait) else message
                 view.show(live, pendingStart, status, if (offerWidget) ::addWidget else null)
             }
+            else -> Unit
         }
     }
 
@@ -247,83 +287,131 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openSignIn(uri: Uri): Boolean {
-        val browser = CustomTabsClient.getPackageName(this, null)
-        if (browser != null && CustomTabsClient.isAuthTabSupported(this, browser)) {
-            val tab = AuthTabIntent.Builder().build()
-            tab.intent.setPackage(browser)
-            try {
-                tab.launch(authTab, uri, ChatLogin.RETURN_SCHEME)
-                return true
-            } catch (_: ActivityNotFoundException) {
-                // The browser may have changed since the capability check.
+    private fun openApiKeyPage() = browse(Uri.parse("https://aistudio.google.com/app/apikey"))
+
+    private fun testKey(value: String) {
+        if (keyBusy) return
+        val view = current as? KeySetupView ?: return
+        keyBusy = true
+        view.showBusy()
+        val model = settings.model
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { GeminiLiveConnectionProbe.test(value, model) }
+            withContext(Dispatchers.Main) {
+                keyBusy = false
+                if (page != Page.KEY) return@withContext
+                val screen = current as? KeySetupView ?: return@withContext
+                when (result) {
+                    is GeminiLiveConnectionProbe.Result.Ok -> {
+                        val saved = runCatching { settings.saveApiKey(value) }
+                        if (saved.isFailure) {
+                            screen.showError("키를 안전하게 저장하지 못했습니다: " + (saved.exceptionOrNull()?.message ?: "KeyStore"))
+                            return@withContext
+                        }
+                        val wasEditing = keyEditing
+                        keyEditing = false
+                        if (wasEditing && setup.getBoolean("finished", false)) {
+                            message = "API 키가 저장되었습니다."
+                            show(if (keyReturn == Page.SETTINGS) Page.SETTINGS else Page.HOME)
+                        } else {
+                            show(Page.ACCESS)
+                        }
+                    }
+                    is GeminiLiveConnectionProbe.Result.Failed -> screen.showError(result.message)
+                }
             }
         }
-        startActivity(Intent(Intent.ACTION_VIEW, uri))
-        return false
     }
 
-    private fun signIn() {
-        val switching = page == Page.HOME
-        if (!switching && login.signedIn) return show(Page.ACCESS)
-        awaitingLogin = true
-        if (signing) {
-            try {
-                browserUrl?.let { openSignIn(it) }
-            } catch (_: ActivityNotFoundException) {
-                Toast.makeText(this, "A web browser is required.", Toast.LENGTH_LONG).show()
-            }
+    private fun currentUiSettings() = LiveUiSettings(
+        model = settings.model,
+        voice = settings.voice,
+        languageCode = settings.languageCode,
+        thinkingLevel = settings.thinkingLevel,
+        visionMode = settings.visionMode,
+        visionProfile = settings.visionProfile,
+        showAxOverlay = settings.showAxOverlay,
+    )
+
+    private fun saveSettings(ui: LiveUiSettings) {
+        settings.model = ui.model
+        settings.voice = ui.voice
+        settings.languageCode = ui.languageCode
+        settings.thinkingLevel = ui.thinkingLevel
+        settings.visionMode = ui.visionMode
+        settings.visionProfile = ui.visionProfile
+        settings.showAxOverlay = ui.showAxOverlay
+        if (ui.openRouterKeyInput.isNotBlank()) {
+            runCatching { settings.saveOpenRouterKey(ui.openRouterKeyInput) }
+        }
+        settings.openRouterFallbackEnabled = ui.openRouterFallbackEnabled
+        SkydiveForeground.active?.setAxOverlayVisible(ui.showAxOverlay)
+        message = if (live) "설정을 저장했습니다. 모델·보이스·화면 전송 모드 변경은 다음 세션부터 적용됩니다." else "설정을 저장했습니다."
+        show(Page.HOME)
+    }
+
+    private fun pickOpenRouter(keyInput: String) {
+        if (openRouterBusy) return
+        val view = settingsView ?: return
+        val key = keyInput.ifBlank { settings.openRouterKey().orEmpty() }.trim()
+        if (key.isEmpty()) {
+            view.showOpenRouterStatus("OpenRouter API 키를 먼저 입력하세요.")
             return
         }
-        signing = true
-        signInError = null
-        refresh()
-        val auth = login
-        val app = applicationContext
-        val service = Intent(app, SignInService::class.java)
-        fun finishCallback() {
-            if (cancelCallback == null) return
-            cancelCallback = null
-            browserUrl = null
-            app.stopService(service)
-        }
-        loginScope.launch {
-            val failure = runCatching {
-                auth.login(switching = switching, openBrowser = { uri, cancel ->
-                    withContext(Dispatchers.Main) {
-                        val activity = awaitActivity()
-                        activity.startForegroundService(service)
-                        cancelCallback = cancel
-                        browserUrl = uri
-                        activity.openSignIn(uri)
-                    }
-                }, awaitReturn = {
-                    withContext(Dispatchers.Main) {
-                        finishCallback()
-                        finishingLogin = true
-                        visible.value?.refresh()
-                        awaitActivity()
-                        Unit
-                    }
-                })
-            }.exceptionOrNull()
-            withContext(Dispatchers.Main) {
-                finishCallback()
-                signing = false
-                finishingLogin = false
-                signInError = when (failure) {
-                    null -> null
-                    is ActivityNotFoundException -> "A web browser is required."
-                    is ChatLogin.Denied -> "Sign-in didn’t complete. Try again."
-                    is UnknownHostException -> "Couldn’t reach OpenAI. Check your connection and try again."
-                    is TimeoutCancellationException, is java.net.SocketTimeoutException -> "Sign-in timed out. Try again."
-                    is ChatLogin.ExchangeFailed -> "OpenAI couldn’t complete sign-in (HTTP ${failure.status}). Try again."
-                    else -> "Sign-in didn’t finish. Check your browser and try again."
-                }
-                if (failure != null) android.util.Log.w("Joyride", "Sign-in failed: " + failure.javaClass.simpleName)
-                visible.value?.refresh()
+        if (keyInput.isNotBlank()) {
+            runCatching { settings.saveOpenRouterKey(keyInput) }.onFailure {
+                view.showOpenRouterStatus("키를 안전하게 저장하지 못했습니다: " + (it.message ?: "KeyStore"))
+                return
             }
         }
+        openRouterBusy = true
+        scope.launch {
+            val picked = withContext(Dispatchers.IO) {
+                val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
+                val fetched = runCatching {
+                    val request = Request.Builder()
+                        .url(OpenRouterFreePicker.MODELS_URL)
+                        .header("Authorization", "Bearer $key")
+                        .header("HTTP-Referer", "https://joyride.local")
+                        .header("X-Title", "Joyride Gemini Live")
+                        .get().build()
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) null else OpenRouterFreePicker.parseModelsJson(response.body?.string().orEmpty())
+                    }
+                }.getOrNull()
+                runCatching { client.dispatcher.executorService.shutdown() }
+                runCatching { client.connectionPool.evictAll() }
+                val best = OpenRouterFreePicker.pickBest(fetched ?: emptyList())
+                Triple(best, fetched != null && fetched.isNotEmpty(), fetched?.size ?: 0)
+            }
+            withContext(Dispatchers.Main) {
+                openRouterBusy = false
+                val (best, online, count) = picked
+                if (best != null) {
+                    settings.openRouterModel = best.id
+                    view.showOpenRouterModel(best.id)
+                    val origin = if (online) "실시간 목록 ${count}개 분석" else "오프라인 큐레이션 목록"
+                    view.showOpenRouterStatus(
+                        "선택됨: ${best.id} (점수 ${best.score}, 이미지 O" +
+                            (if (best.hasAudio) ", 오디오 O" else "") +
+                            (if (best.supportsTools) ", 도구 O" else "") + ") · $origin",
+                    )
+                } else {
+                    view.showOpenRouterStatus("모델을 고르지 못했습니다. 잠시 후 다시 시도하세요.")
+                }
+            }
+        }
+    }
+
+    private fun openSettings() {
+        message = ""
+        show(Page.SETTINGS)
+    }
+
+    private fun changeKey() {
+        keyReturn = Page.SETTINGS
+        keyEditing = true
+        show(Page.KEY)
     }
 
     private fun showAccessGuide() {
@@ -344,12 +432,13 @@ class MainActivity : ComponentActivity() {
         if (controlsEnabled) return finishSetup()
         try {
             // Stock Settings scrolls to and highlights this preference. Other Settings apps can ignore it.
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                .putExtra(":settings:fragment_args_key", controls.flattenToString()))
+            startActivity(
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .putExtra(":settings:fragment_args_key", controls.flattenToString()),
+            )
             accessStep = AccessStep.GUIDE
             val hint = if (accessGuide == AccessGuide.ANDROID) R.string.controls_hint else R.string.galaxy_hint
-            Toast.makeText(this, getString(hint, getString(R.string.controls_name)),
-                Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(hint, getString(R.string.controls_name)), Toast.LENGTH_LONG).show()
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, "Open Accessibility in Android Settings.", Toast.LENGTH_LONG).show()
         }
@@ -388,7 +477,7 @@ class MainActivity : ComponentActivity() {
             ComponentName(this, StartTile::class.java),
             getString(R.string.app_name),
             Icon.createWithResource(this, R.drawable.notification_cursor),
-            mainExecutor
+            mainExecutor,
         ) { result ->
             when (result) {
                 StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED,
@@ -401,15 +490,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun options(anchor: View) {
-        if (pendingStart || signing || popup != null) return
+        if (pendingStart || popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
         val session = SkydiveForeground.active
         if (session != null) {
-            val current = session.muted ?: return
-            options.menu.add(if (current) R.string.unmute_microphone else R.string.mute_microphone).setOnMenuItemClickListener {
-                session.setMicrophoneMuted(!current)
+            val muted = session.muted ?: return
+            options.menu.add(if (muted) R.string.unmute_microphone else R.string.mute_microphone).setOnMenuItemClickListener {
+                session.setMicrophoneMuted(!muted)
                 true
             }
+            options.menu.add(if (session.axOverlayVisible) R.string.ax_overlay_hide else R.string.ax_overlay_show)
+                .setOnMenuItemClickListener {
+                    session.setAxOverlayVisible(!session.axOverlayVisible)
+                    true
+                }
+            val mode = if (settings.visionMode == inc.`fun`.joyride.live.VisionMode.CONTINUOUS) "연속 1 FPS" else "말·작업 때만"
+            options.menu.add("화면 프레임 ${session.framesSent}장 전송 · $mode").setEnabled(false)
             options.setOnDismissListener { popup = null }
             popup = options
             return options.show()
@@ -422,6 +518,10 @@ class MainActivity : ComponentActivity() {
             addTile()
             true
         }
+        options.menu.add(R.string.gemini_settings).setOnMenuItemClickListener {
+            openSettings()
+            true
+        }
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
                 unwrapped = false
@@ -429,17 +529,17 @@ class MainActivity : ComponentActivity() {
                 true
             }
         }
-        if (!accessDenied) options.menu.add(R.string.switch_account).setOnMenuItemClickListener {
-            signIn()
+        options.menu.add(R.string.change_api_key).setOnMenuItemClickListener {
+            changeKey()
             true
         }
-        options.menu.add(R.string.sign_out).setOnMenuItemClickListener {
-            accessDenied = false
-            awaitingLogin = false
-            login.signOut()
+        options.menu.add(R.string.clear_api_key).setOnMenuItemClickListener {
+            settings.clearApiKey()
             setup.edit().remove("finished").apply()
             message = ""
-            show(Page.SIGN_IN)
+            keyEditing = false
+            keyReturn = Page.WELCOME
+            show(Page.KEY)
             true
         }
         options.setOnDismissListener { popup = null }
@@ -448,10 +548,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVoice() {
-        if (page != Page.HOME || accessDenied || signing || live || pendingStart) return
+        if (page != Page.HOME || live || pendingStart) return
         offerWidget = false
         message = ""
-        if (!login.signedIn) return show(Page.SIGN_IN)
+        if (!settings.hasApiKey()) return show(Page.KEY)
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
         refresh()
@@ -464,6 +564,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun share() {
+        // MediaProjection is preferred (warm latest-frame buffer, no screenshot throttle). If the user
+        // declines, the session still starts and vision falls back to AccessibilityService.takeScreenshot.
         val manager = getSystemService(MediaProjectionManager::class.java)!!
         val prompt = if (Build.VERSION.SDK_INT >= 34) {
             manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
@@ -473,27 +575,35 @@ class MainActivity : ComponentActivity() {
         startActivityForResult(prompt, SCREEN)
     }
 
-    override fun onRequestPermissionsResult(code: Int, names: Array<String>, grants: IntArray) {
-        super.onRequestPermissionsResult(code, names, grants)
-        if (code != MICROPHONE || !pendingStart) return
-        if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) share()
+    private fun startSession(projection: Intent?) {
+        if (!settings.hasApiKey() || live) return
+        if (!connected) {
+            message = getString(R.string.controls_timeout)
+            refresh()
+            return
+        }
+        val intent = Intent(this, SkydiveForeground::class.java)
+        if (projection != null) intent.putExtra("projection", projection)
+        startForegroundService(intent)
+        refresh()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != MICROPHONE || !pendingStart) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) share()
         else {
             pendingStart = false
-            message = "Allow microphone access to start a voice session."
+            message = "Allow microphone access to start a Gemini Live session."
             refresh()
         }
     }
 
-    override fun onActivityResult(code: Int, result: Int, data: Intent?) {
-        super.onActivityResult(code, result, data)
-        if (code != SCREEN || !pendingStart) return
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != SCREEN || !pendingStart) return
         pendingStart = false
-        if (result == RESULT_OK && data != null && login.signedIn && !live) {
-            if (!connected) message = getString(R.string.controls_timeout)
-            else startForegroundService(Intent(this, SkydiveForeground::class.java)
-                .putExtra("projection", data).putExtra("task", ""))
-        }
-        refresh()
+        startSession(if (resultCode == RESULT_OK) data else null)
     }
 
     // Only the private widget alias may request Start. Recents and ordinary launches just open the UI.
@@ -540,15 +650,7 @@ class MainActivity : ComponentActivity() {
         private const val MICROPHONE = 1
         private const val SCREEN = 2
         private val visible = MutableStateFlow<MainActivity?>(null)
-        private val loginScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("ChatGPT sign-in"))
-        private const val RETURN_TIMEOUT_MS = 180_000L
-        private suspend fun awaitActivity() = withTimeout(RETURN_TIMEOUT_MS) { visible.filterNotNull().first() }
-
-        private var finishingLogin = false
-        private var signing = false
-        private var browserUrl: Uri? = null
-        private var cancelCallback: (() -> Unit)? = null
-        private var signInError: String? = null
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("Gemini key test"))
         private var message = ""
         private var denialPending = false
 

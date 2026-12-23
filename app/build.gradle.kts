@@ -8,30 +8,31 @@ android {
     // Package native libraries unchanged so builds match with or without the NDK.
     packaging.jniLibs.keepDebugSymbols += "**/*.so"
     defaultConfig {
-        applicationId = "inc.fun.joyride"
+        // Installs alongside the original Joyride so both can coexist.
+        applicationId = "inc.fun.joyride.gemini"
         minSdk = 33
         targetSdk = 37
-        versionCode = 28
-        versionName = "0.1.27"
+        versionCode = 1
+        versionName = "1.0.0-gemini"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     sourceSets.named("main") {
         java.directories.add("../kernel/service/src")
         kotlin.directories.add("../kernel/service/src")
-        assets.directories.add("../kernel/runtime")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    val releaseStore = providers.environmentVariable("SKYDROID_STORE").orNull
+    val releaseStore = providers.environmentVariable("GEMINI_KEYSTORE").orNull
     if (releaseStore != null) {
-        signingConfigs.create("prototype") {
+        signingConfigs.create("release") {
             storeFile = file(releaseStore)
-            storePassword = providers.environmentVariable("SKYDROID_PASSWORD").get()
-            keyAlias = "skydroid"
-            keyPassword = storePassword
+            storePassword = providers.environmentVariable("GEMINI_KEYSTORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("GEMINI_KEY_ALIAS").orNull ?: "joyride"
+            keyPassword = providers.environmentVariable("GEMINI_KEY_PASSWORD").orNull
+                ?: storePassword
         }
     }
     buildTypes {
@@ -39,7 +40,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (releaseStore != null) signingConfig = signingConfigs.getByName("prototype")
+            if (releaseStore != null) signingConfig = signingConfigs.getByName("release")
         }
         debug { applicationIdSuffix = ".debug" }
     }
@@ -47,9 +48,10 @@ android {
 
 dependencies {
     implementation("androidx.activity:activity:1.13.0")
-    implementation("androidx.browser:browser:1.10.0")
-    implementation("io.github.dokar3:quickjs-kt-android:1.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // Live Interactions REST (:interactions, :webrtc SDP exchange) over HTTPS.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Joyride's bundled WebRTC stack: native RTP Opus audio, H.264 screen video, "events" DataChannel.
     implementation("io.github.webrtc-sdk:android:150.7871.10")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

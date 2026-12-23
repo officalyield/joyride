@@ -44,7 +44,7 @@ private fun View.setPagePadding(top: Int = 0) {
     setPadding(side, top, side, context.dp(24))
 }
 
-private fun Context.label(words: CharSequence, size: Int = 15, color: Int = muted, weight: Int = 500) =
+internal fun Context.label(words: CharSequence, size: Int = 15, color: Int = muted, weight: Int = 500) =
     TextView(this).apply {
         text = words
         textSize = size.toFloat()
@@ -56,13 +56,13 @@ private fun Context.label(words: CharSequence, size: Int = 15, color: Int = mute
         breakStrategy = LineBreaker.BREAK_STRATEGY_BALANCED
     }
 
-private fun Context.title(words: CharSequence) = label(words, 24, ink).apply {
+internal fun Context.title(words: CharSequence) = label(words, 24, ink).apply {
     letterSpacing = -.008f
     isAccessibilityHeading = true
     minimumHeight = lineHeight
 }
 
-private fun Context.pill(words: String, primary: Boolean = true, tap: () -> Unit) =
+internal fun Context.pill(words: String, primary: Boolean = true, tap: () -> Unit) =
     object : Button(this) {
         override fun setPressed(pressed: Boolean) {
             super.setPressed(pressed)
@@ -440,7 +440,7 @@ private class AccessArt(context: Context) : View(context) {
     }
 }
 
-internal class HomeView(context: Context, start: () -> Unit, options: (View) -> Unit, discord: () -> Unit) :
+internal class HomeView(context: Context, start: () -> Unit, options: (View) -> Unit, settingsLink: () -> Unit) :
     FrameLayout(context) {
     private val art = context.illustration(SkyView.Scene.HOME)
     private val control = FrameLayout(context)
@@ -499,11 +499,9 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPagePadding()
-            addView(context.label("Join our Discord", color = ink, weight = 600).apply {
-                setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.external, 0)
-                compoundDrawablePadding = context.dp(4)
+            addView(context.label(context.getString(R.string.gemini_settings), color = ink, weight = 600).apply {
                 minimumHeight = context.dp(48)
-                setOnClickListener { discord() }
+                setOnClickListener { settingsLink() }
             }, WRAP_CONTENT, WRAP_CONTENT)
             addView(context.label(context.getText(R.string.home_credit), size = 14).apply {
                 // Match the bottom baseline of the standard setup captions.

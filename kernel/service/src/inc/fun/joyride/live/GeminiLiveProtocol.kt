@@ -1,0 +1,347 @@
+package inc.`fun`.joyride.live
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.Base64
+import java.util.Locale
+
+/**
+ * Pure protocol layer for the Gemini Live Interactions API over **native WebRTC** (v1beta).
+ *
+ * Verified against the official docs and the @google/genai SDK source on 2026-12-23:
+ *  - Create live interaction: POST https://generativelanguage.googleapis.com/v1beta/interactions
+ *      headers: x-goog-api-key, Content-Type: application/json
+ *      body: { model, store: false, system_instruction, tools, generation_config }
+ *      → { id: "..." }
+ *  - Optional ephemeral token: POST /v1beta/interactions/{id}/auth_tokens → { auth_token: "auth_tokens/..." }
+ *  - WebRTC SDP exchange: POST /v1beta/interactions/{id}:webrtc  body { "offer_sdp": "..." }
+ *      → { "answer_sdp": "..." }
+ *  - Client creates an RTCDataChannel labelled "events" BEFORE the SDP offer (so SCTP is in the offer).
+ *  - Client → server DataChannel JSON: input.video.append, function_result, input, interaction.complete,
+ *      interaction.cancel, interaction.disconnect. (Audio is native RTP — input.audio.* is rejected here.)
+ *  - Server → client DataChannel JSON: interaction.connected, interaction.status_update,
+ *      interaction.requires_reconnection, interaction.completed, output.transcript.*, output.interrupted,
+ *      function_call, error, usage_update, step.*.
+ *  - thinking_level on Live Interactions is lowercase: "minimal" (gemini-live-1 only), "low", "medium", "high".
+ *  - speech_config must be a one-element ARRAY: [{ "voice": "Fola", "language": "ko-KR" }].
+ *
+ * No Android classes are referenced so the whole contract is unit-testable on the JVM.
+ */
+object GeminiLiveProtocol {
+    const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    const val API_VERSION = "v1beta"
+    const val DEFAULT_MODEL = "gemini-live-1"
+    const val MODEL_LIVE_1 = "gemini-live-1"
+    const val MODEL_DUPLEX_1 = "gemini-live-duplex-1"
+
+    /** Fola is the documented default voice on both gemini-live-1 and gemini-live-duplex-1. */
+    const val DEFAULT_VOICE = "Fola"
+    const val DEFAULT_LANGUAGE = "ko-KR"
+    val VOICE_SUGGESTIONS = listOf("Fola", "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")
+
+    const val DATA_CHANNEL_LABEL = "events"
+    const val VIDEO_MIME = "image/jpeg"
+
+    /** 64 KiB SCTP message cap minus JSON/base64 overhead → keep raw JPEGs under ~48 KiB on the DataChannel. */
+    const val MAX_DATACHANNEL_JPEG_BYTES = 48 * 1024
+
+    val THINKING_LEVELS = listOf("minimal", "low", "medium", "high")
+    val DUPLEX_THINKING_LEVELS = listOf("low", "medium", "high")
+
+    data class ModelOption(val id: String, val label: String, val note: String)
+
+    val MODELS = listOf(
+        ModelOption(
+            MODEL_LIVE_1,
+            "Gemini Live 1 (추천 · GA)",
+            "턴 기반 대화 + 끊어치기(barge-in) · 한국어 포함 70+ 언어 · 멀티스텝 도구 호출",
+        ),
+        ModelOption(
+            MODEL_DUPLEX_1,
+            "Gemini Live Duplex 1 (풀듀플렉스 · v1beta)",
+            "겹쳐 말하는 풀듀플렉스 AV · 영어 최적화 · minimal 불가(low/medium/high) · 백채널",
+        ),
+    )
+
+    fun isDuplex(model: String): Boolean = model.trim() == MODEL_DUPLEX_1
+
+    fun thinkingLevelsFor(model: String): List<String> = if (isDuplex(model)) DUPLEX_THINKING_LEVELS else THINKING_LEVELS
+
+    fun normalizeThinking(model: String, level: String?): String {
+        val allowed = thinkingLevelsFor(model)
+        val value = level?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (value in allowed) value else if (isDuplex(model)) "medium" else "minimal"
+    }
+
+    // ---- Endpoints ----------------------------------------------------------------------
+
+    private fun encodeSegment(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    fun interactionsUrl(base: String = BASE_URL): String = "$base/interactions"
+    fun webrtcUrl(interactionId: String, base: String = BASE_URL): String =
+        "${interactionsUrl(base)}/${encodeSegment(interactionId)}:webrtc"
+    fun authTokensUrl(interactionId: String, base: String = BASE_URL): String =
+        "${interactionsUrl(base)}/${encodeSegment(interactionId)}/auth_tokens"
+    fun cancelUrl(interactionId: String, base: String = BASE_URL): String =
+        "${interactionsUrl(base)}/${encodeSegment(interactionId)}/cancel"
+
+    // ---- Create interaction -------------------------------------------------------------
+
+    data class LiveSetupConfig(
+        val model: String = DEFAULT_MODEL,
+        val voiceName: String = DEFAULT_VOICE,
+        val languageCode: String = DEFAULT_LANGUAGE,
+        /** lowercase: minimal / low / medium / high (minimal is rejected on gemini-live-duplex-1) */
+        val thinkingLevel: String = "minimal",
+        val systemInstruction: String,
+        /** Interactions function tools: { "type": "function", "name", "description", "parameters" } */
+        val toolDeclarations: List<JSONObject> = emptyList(),
+        val silenceDurationMs: Int = 350,
+        val prefixPaddingMs: Int = 80,
+        val store: Boolean = false,
+    )
+
+    fun buildCreateInteraction(config: LiveSetupConfig): JSONObject {
+        val model = config.model.trim()
+        require(model.isNotEmpty()) { "Model is empty" }
+        val thinking = normalizeThinking(model, config.thinkingLevel)
+        require(!(isDuplex(model) && thinking == "minimal")) { "gemini-live-duplex-1 rejects thinking_level=minimal" }
+
+        val generation = JSONObject().put("thinking_level", thinking)
+
+        val voiceName = config.voiceName.trim().ifEmpty { DEFAULT_VOICE }
+        val speech = JSONObject().put("voice", voiceName)
+        val language = config.languageCode.trim()
+        if (language.isNotEmpty()) speech.put("language", language)
+        // The API requires speech_config to be an ARRAY of { voice, language }.
+        generation.put("speech_config", JSONArray().put(speech))
+
+        // Automatic VAD tuning (manual VAD is WebSocket-only and returns HTTP 400 on :webrtc).
+        generation.put(
+            "audio_config",
+            JSONObject()
+                .put("start_of_speech_sensitivity", "high")
+                .put("end_of_speech_sensitivity", "high")
+                .put("prefix_padding_ms", config.prefixPaddingMs.coerceIn(0, 2000))
+                .put("silence_duration_ms", config.silenceDurationMs.coerceIn(0, 5000))
+                .put("activity_handling", "start_of_activity_interrupts"),
+        )
+
+        val body = JSONObject()
+            .put("model", model)
+            .put("store", config.store) // Live Interactions requires store: false
+            .put("system_instruction", config.systemInstruction)
+            .put("generation_config", generation)
+        if (config.toolDeclarations.isNotEmpty()) {
+            body.put("tools", JSONArray(config.toolDeclarations))
+        }
+        return body
+    }
+
+    /** Parses the created interaction id; accepts both { id } and { interaction: { id } }. */
+    fun parseInteractionId(body: String): String? = runCatching {
+        val root = JSONObject(body)
+        (root.optString("id", "").takeIf { it.isNotBlank() }
+            ?: root.optJSONObject("interaction")?.optString("id", "")?.takeIf { it.isNotBlank() })
+    }.getOrNull()
+
+    /** Optional ephemeral token flow: POST /v1beta/interactions/{id}/auth_tokens (30 min default, 20 h max). */
+    fun buildAuthTokenBody(expireTimeRfc3339: String? = null): JSONObject =
+        JSONObject().apply { if (!expireTimeRfc3339.isNullOrBlank()) put("expire_time", expireTimeRfc3339) }
+
+    fun parseAuthToken(body: String): String? = runCatching {
+        JSONObject(body).optString("auth_token", "").takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    // ---- WebRTC SDP exchange ------------------------------------------------------------
+
+    fun buildWebRtcBody(offerSdp: String): JSONObject {
+        require(offerSdp.isNotBlank()) { "Offer SDP is empty" }
+        return JSONObject().put("offer_sdp", offerSdp)
+    }
+
+    fun parseAnswerSdp(body: String): String? = runCatching {
+        JSONObject(body).optString("answer_sdp", "").takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    // ---- DataChannel client → server events ---------------------------------------------
+
+    fun buildInputVideoAppend(jpeg: ByteArray, streamId: String? = null): JSONObject {
+        val event = JSONObject()
+            .put("event_type", "input.video.append")
+            .put("mime_type", VIDEO_MIME)
+            .put("data", Base64.getEncoder().encodeToString(jpeg))
+        if (!streamId.isNullOrBlank()) event.put("stream_id", streamId)
+        return event
+    }
+
+    fun buildInputVideoAppendJson(jpeg: ByteArray, streamId: String? = null): String =
+        buildInputVideoAppend(jpeg, streamId).toString()
+
+    /** Raw JPEG must stay under ~48 KiB so the base64 JSON frame fits the 64 KiB SCTP message limit. */
+    fun fitsDataChannel(jpeg: ByteArray): Boolean = jpeg.isNotEmpty() && jpeg.size <= MAX_DATACHANNEL_JPEG_BYTES
+
+    /** Discrete text turn (gemini-live-1 only; unsupported on gemini-live-duplex-1). */
+    fun buildInputText(text: String): JSONObject = JSONObject()
+        .put("event_type", "input")
+        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+
+    fun buildFunctionResult(callId: String, name: String, isError: Boolean, result: JSONObject): JSONObject = JSONObject()
+        .put("event_type", "function_result")
+        .put("call_id", callId)
+        .put("name", name)
+        .put("is_error", isError)
+        .put("result", result)
+
+    fun buildInteractionComplete(): JSONObject = JSONObject().put("event_type", "interaction.complete")
+    fun buildInteractionCancel(): JSONObject = JSONObject().put("event_type", "interaction.cancel")
+    fun buildInteractionDisconnect(): JSONObject = JSONObject().put("event_type", "interaction.disconnect")
+
+    // ---- DataChannel server → client events ---------------------------------------------
+
+    sealed interface ServerEvent {
+        data class Connected(val interactionId: String?) : ServerEvent
+        data class Status(val status: String) : ServerEvent
+        data object RequiresReconnection : ServerEvent
+        data object Completed : ServerEvent
+        data object Cancelled : ServerEvent
+        data class TranscriptStart(val transcriptId: String, val source: String) : ServerEvent
+        data class TranscriptDelta(val transcriptId: String, val text: String, val transcriptionType: String) : ServerEvent
+        data class TranscriptStop(val transcriptId: String) : ServerEvent
+        data object Interrupted : ServerEvent
+        data class FunctionCall(val callId: String, val name: String, val arguments: JSONObject) : ServerEvent
+        data class ServerError(val code: String, val message: String) : ServerEvent
+    }
+
+    /** Frames are either a single JSON event or a batch `{ "events": [ ... ] }`. */
+    fun parseServerEvents(raw: String): List<ServerEvent> {
+        val root = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val batch = root.optJSONArray("events")
+        val events = ArrayList<ServerEvent>()
+        if (batch != null) {
+            for (i in 0 until batch.length()) {
+                batch.optJSONObject(i)?.let { ev -> parseSingleEvent(ev)?.let(events::add) }
+            }
+        } else {
+            parseSingleEvent(root)?.let(events::add)
+        }
+        return events
+    }
+
+    private fun parseSingleEvent(obj: JSONObject): ServerEvent? {
+        val type = obj.optString("event_type", "")
+        return when (type) {
+            "interaction.connected" -> ServerEvent.Connected(
+                obj.optString("interaction_id", "").takeIf { it.isNotBlank() },
+            )
+            "interaction.status_update" -> ServerEvent.Status(obj.optString("status", ""))
+            "interaction.requires_reconnection" -> ServerEvent.RequiresReconnection
+            "interaction.completed" -> ServerEvent.Completed
+            "interaction.cancelled", "interaction.canceled" -> ServerEvent.Cancelled
+            "output.transcript.start" -> {
+                val id = obj.optString("transcript_id", "")
+                if (id.isBlank()) null else ServerEvent.TranscriptStart(id, obj.optString("source", "model").ifBlank { "model" })
+            }
+            "output.transcript.delta" -> {
+                val id = obj.optString("transcript_id", "")
+                if (id.isBlank()) null else ServerEvent.TranscriptDelta(
+                    id,
+                    obj.optString("text", ""),
+                    obj.optString("transcription_type", "final").ifBlank { "final" },
+                )
+            }
+            "output.transcript.stop" -> {
+                val id = obj.optString("transcript_id", "")
+                if (id.isBlank()) null else ServerEvent.TranscriptStop(id)
+            }
+            "output.interrupted" -> ServerEvent.Interrupted
+            "function_call" -> {
+                val callId = obj.optString("call_id", "")
+                val name = obj.optString("name", "")
+                if (callId.isBlank() || name.isBlank()) null
+                else ServerEvent.FunctionCall(callId, name, obj.optJSONObject("arguments") ?: JSONObject())
+            }
+            "error" -> {
+                val error = obj.optJSONObject("error") ?: obj
+                ServerEvent.ServerError(
+                    code = error.optString("code", obj.optString("code", "")),
+                    message = error.optString("message", obj.optString("message", "")),
+                )
+            }
+            else -> null // output.audio.*, step.*, usage_update, interaction.created, media.* are ignored over WebRTC
+        }
+    }
+
+    // ---- Transcripts --------------------------------------------------------------------
+
+    /**
+     * Tracks `output.transcript.start / delta / stop` keyed by transcript_id.
+     * `final` deltas are incremental (append); `interim` text is an uncommitted hypothesis (replace tail).
+     */
+    class TranscriptTracker {
+        data class Line(val source: String, val text: String)
+
+        private class Entry(val source: String) {
+            val committed = StringBuilder()
+            var interim: String = ""
+            fun display(): String = (committed.toString() + interim).trim()
+        }
+
+        private val entries = HashMap<String, Entry>()
+
+        fun start(id: String, source: String) {
+            entries[id] = Entry(source.ifBlank { "model" })
+        }
+
+        /** Returns the model caption to show (final + interim tail), or null for user/interim lines. */
+        fun delta(id: String, text: String, transcriptionType: String): Line? {
+            val entry = entries[id] ?: return null
+            if (transcriptionType == "interim") {
+                entry.interim = text
+                return if (entry.source == "model") Line(entry.source, entry.display()) else null
+            }
+            entry.committed.append(text)
+            entry.interim = ""
+            return if (entry.source == "model") Line(entry.source, entry.display()) else null
+        }
+
+        fun stop(id: String): Line? {
+            val entry = entries.remove(id) ?: return null
+            val full = entry.display()
+            return if (full.isEmpty()) null else Line(entry.source, full)
+        }
+
+        fun clear() = entries.clear()
+    }
+
+    // ---- Errors -------------------------------------------------------------------------
+
+    fun httpErrorFor(status: Int, model: String): String = when (status) {
+        400 -> "요청이 거부되었습니다. 모델($model)·보이스·설정을 확인하세요. (HTTP 400)"
+        401, 403 -> "API 키가 올바르지 않거나 Live Interactions 권한이 없습니다. Gemini API 유료 등급 키인지 확인하세요. (HTTP $status)"
+        404 -> "모델 '$model' 또는 세션을 찾을 수 없습니다. (HTTP 404)"
+        429 -> "Gemini API 할당량/속도 제한을 초과했습니다. 잠시 후 다시 시도하세요. (HTTP 429)"
+        in 500..599 -> "Gemini 서버 오류가 발생했습니다. 잠시 후 다시 시도하세요. (HTTP $status)"
+        else -> "Gemini Live 연결에 실패했습니다. (HTTP $status)"
+    }
+
+    fun serverErrorFor(code: String, message: String): String {
+        val c = code.lowercase(Locale.ROOT)
+        return when {
+            c.contains("rate_limit") || c.contains("quota") || c.contains("too_many") || c.contains("resource_exhausted") ->
+                "Gemini Live 사용량/속도 제한에 걸렸습니다. 잠시 후 다시 시도하세요."
+            c.contains("invalid_argument") || c.contains("invalid") ->
+                "요청이 올바르지 않습니다. 모델·보이스·도구 설정을 확인하세요."
+            c.contains("permission") || c.contains("unauthenticated") || c.contains("api_key") || c.contains("forbidden") ->
+                "API 키 권한을 확인하세요. Live Interactions는 유료 등급 키가 필요합니다."
+            c.contains("not_found") -> "세션 또는 모델을 찾을 수 없습니다."
+            else -> if (message.isNotBlank()) "Gemini Live 오류: ${message.take(140)}"
+            else "Gemini Live 오류가 발생했습니다 (${code.ifBlank { "unknown" }})."
+        }
+    }
+}

@@ -1,0 +1,617 @@
+package inc.`fun`.joyride.live
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import inc.`fun`.joyride.skydive.SessionMicrophone
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Gemini Live session over **native WebRTC** (Live Interactions API, v1beta).
+ *
+ *  1. POST /v1beta/interactions (store:false, model, system_instruction, tools, generation_config) → interaction id
+ *  2. Build an AUDIO-ONLY WebRTC PeerConnection (no continuous video RTP track — Free-tier quota saver):
+ *       - Opus microphone track (SEND_RECV) + remote audio playout via JavaAudioDeviceModule (built-in AEC/NS/AGC)
+ *       - recvonly video m-line (matches the official SDK; vision travels on the DataChannel instead:
+ *         gated `input.video.append` JPEG frames sent only when speaking / after actions)
+ *       - RTCDataChannel "events" (created BEFORE the offer so SCTP is in the SDP)
+ *  3. POST /v1beta/interactions/{id}:webrtc with { offer_sdp } → { answer_sdp }
+ *  4. Exchange JSON events over the "events" DataChannel (function_call/function_result, transcripts,
+ *     output.interrupted, interaction.status_update, interaction.requires_reconnection, ...)
+ *
+ * Mute is done on the mic track (never input.audio.* on the DataChannel — the server rejects it on WebRTC).
+ * On interaction.requires_reconnection the local audio track & microphone stay alive; only the
+ * PeerConnection + DataChannel are rebuilt with a fresh SDP offer against the same interaction id.
+ */
+internal class GeminiLiveSession(
+    private val context: Context,
+    private val settings: GeminiLiveSettings,
+    private val apiKey: String,
+    private val listener: Listener,
+    private val toolRunner: (ToolCallRequest) -> JSONObject,
+) : LiveEngine {
+
+    interface Listener {
+        /** DataChannel "events" is open. [first] is false after a reconnect. */
+        fun onConnected(first: Boolean)
+        fun onReconnected()
+        fun onStatus(text: String)
+        fun onInterrupted()
+        fun onTranscript(source: String, text: String, isFinal: Boolean)
+        /** User started speaking (first user transcript activity or output.interrupted) → 1 speech-onset frame. */
+        fun onUserSpeechActivity()
+        fun onUserSpeechEnd()
+        /** interaction.status_update -> idle: back to 0 FPS when nothing is pending. */
+        fun onTurnIdle()
+        fun onFunctionCallQueued()
+        fun onFunctionCallCompleted()
+        fun onMicrophoneStatus(resId: Int)
+        /** Final termination (not called after a user-initiated close()). */
+        fun onClosed(message: String)
+    }
+
+    companion object {
+        private const val TAG = "Joyride"
+        private const val JSON_MEDIA = "application/json; charset=utf-8"
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val MAX_DATACHANNEL_MESSAGE_BYTES = 64 * 1024 - 1024
+
+        private var initialized = false
+
+        @Synchronized
+        private fun initializeOnce(context: Context) {
+            if (initialized) return
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions(),
+            )
+            initialized = true
+        }
+    }
+
+    private class HttpStatus(val code: Int) : Exception("HTTP $code")
+
+    private class Description : SdpObserver {
+        private val result = CompletableDeferred<SessionDescription?>()
+        override fun onCreateSuccess(value: SessionDescription) { result.complete(value) }
+        override fun onSetSuccess() { result.complete(null) }
+        override fun onCreateFailure(message: String) { result.completeExceptionally(IllegalStateException(message)) }
+        override fun onSetFailure(message: String) = onCreateFailure(message)
+        suspend fun await(): SessionDescription? = withTimeout(10_000) { result.await() }
+    }
+
+    internal open class PeerEvents : PeerConnection.Observer {
+        val gathered = CompletableDeferred<Unit>()
+        var onLost: (() -> Unit)? = null
+        var onConnected: (() -> Unit)? = null
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+            if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.complete(Unit)
+        }
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {}
+        override fun onIceConnectionReceivingChange(value: Boolean) {}
+        override fun onIceCandidate(candidate: org.webrtc.IceCandidate) {}
+        override fun onIceCandidatesRemoved(candidates: Array<org.webrtc.IceCandidate>) {}
+        override fun onSignalingChange(state: PeerConnection.SignalingState) {}
+        override fun onAddStream(stream: MediaStream) {}
+        override fun onRemoveStream(stream: MediaStream) {}
+        override fun onDataChannel(channel: DataChannel) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<MediaStream>?) {
+            val track = receiver.track()
+            if (track != null && track.kind() == "audio") track.setEnabled(true)
+        }
+        override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+            when (state) {
+                PeerConnection.PeerConnectionState.CONNECTED -> onConnected?.invoke()
+                PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> onLost?.invoke()
+                else -> Unit
+            }
+        }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "Gemini-WebRTC") }.asCoroutineDispatcher()
+    private val scope = CoroutineScope(worker + SupervisorJob())
+    /** Blocking tool execution (confirmation dialog waits) must not stall WebRTC callbacks. */
+    private val tools = Executors.newSingleThreadExecutor { Thread(it, "Gemini-tools") }
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+    private val tracker = GeminiLiveProtocol.TranscriptTracker()
+    private val lock = Any()
+    private val finishGuard = AtomicBoolean(false)
+    private val cleanGuard = AtomicBoolean(false)
+    private val userTranscripts = HashSet<String>()
+
+    @Volatile private var closed = false
+    @Volatile private var closedByUser = false
+    @Volatile private var ready = false
+    @Volatile private var everConnected = false
+    @Volatile private var reconnecting = false
+    @Volatile private var serverTerminal = false
+    @Volatile private var interactionId: String? = null
+
+    // WebRTC objects (audio track & source live across reconnects; only the PeerConnection + DataChannel are rebuilt)
+    private var egl: EglBase? = null
+    private var factory: PeerConnectionFactory? = null
+    private var pc: PeerConnection? = null
+    private var pcEvents: PeerEvents? = null
+    private var audioSource: AudioSource? = null
+    private var micTrack: AudioTrack? = null
+    private var channel: DataChannel? = null
+    private var channelOpen = CompletableDeferred<Unit>()
+    private var notifiedChannel: DataChannel? = null
+
+    private val microphone = SessionMicrophone(
+        record = { enabled, applied ->
+            scope.launch {
+                if (closed) return@launch
+                try {
+                    val peer = pc
+                    val mic = micTrack
+                    if (peer != null && mic != null) {
+                        if (enabled) peer.setAudioRecording(true)
+                        mic.setEnabled(enabled)
+                        if (!enabled) peer.setAudioRecording(false)
+                    }
+                    main.post { if (!closed) applied() }
+                } catch (_: Exception) {
+                    finish("마이크 상태를 변경하지 못했습니다")
+                }
+            }
+        },
+        status = { resId -> main.post { listener.onMicrophoneStatus(resId) } },
+    )
+
+    override val muted: Boolean get() = microphone.muted
+    override val isReady: Boolean get() = ready
+
+    override fun setMicrophoneMuted(value: Boolean) = microphone.mute(value)
+
+    // ---- Connect ------------------------------------------------------------------------
+
+    override fun connect() {
+        if (closed) return
+        scope.launch {
+            try {
+                val id = createInteraction()
+                interactionId = id
+                Log.i(TAG, "Live interaction created: " + id.take(12))
+                connectWebRtc(id, firstTime = true)
+            } catch (e: HttpStatus) {
+                finish(GeminiLiveProtocol.httpErrorFor(e.code, settings.model))
+            } catch (e: TimeoutCancellationException) {
+                finish("Gemini Live 연결 시간이 초과되었습니다. 다시 시도하세요.")
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini Live connect failed: " + e.javaClass.simpleName)
+                finish("Gemini Live 세션을 시작하지 못했습니다 (" + (e.message?.take(60) ?: e.javaClass.simpleName) + ")")
+            }
+        }
+    }
+
+    private fun createInteraction(): String {
+        val body = GeminiLiveProtocol.buildCreateInteraction(settings.setupConfig())
+        val response = postJson(GeminiLiveProtocol.interactionsUrl(), body)
+        return GeminiLiveProtocol.parseInteractionId(response.toString())
+            ?: throw IllegalStateException("세션 ID를 받지 못했습니다")
+    }
+
+    private fun postJson(url: String, body: JSONObject): JSONObject {
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .post(body.toString().toRequestBody(JSON_MEDIA.toMediaType()))
+            .build()
+        http.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw HttpStatus(response.code)
+            return runCatching { JSONObject(text) }.getOrElse { JSONObject() }
+        }
+    }
+
+    /** Runs on the WebRTC worker thread. Creates the PeerConnection, offer, SDP exchange and waits for the channel. */
+    private suspend fun connectWebRtc(id: String, firstTime: Boolean) {
+        val peer = buildPeerConnection()
+        val offer = Description().also { peer.createOffer(it, MediaConstraints()) }.await()!!
+        Description().also { peer.setLocalDescription(it, offer) }.await()
+        val events = pcEvents
+        if (events != null) runCatching { withTimeout(4_000) { events.gathered.await() } }
+        val offerSdp = peer.localDescription?.description ?: error("SDP offer missing")
+        val answer = postJson(GeminiLiveProtocol.webrtcUrl(id), GeminiLiveProtocol.buildWebRtcBody(offerSdp))
+        val answerSdp = GeminiLiveProtocol.parseAnswerSdp(answer.toString()) ?: error("answer_sdp missing")
+        Description().also {
+            peer.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+        }.await()
+        withTimeout(if (firstTime) 15_000 else 12_000) { channelOpen.await() }
+    }
+
+    private fun buildPeerConnection(): PeerConnection {
+        val f = ensureFactory()
+        if (audioSource == null) {
+            audioSource = f.createAudioSource(MediaConstraints())
+            micTrack = f.createAudioTrack("mic", audioSource).apply { setEnabled(false) }
+        }
+        val events = PeerEvents()
+        val peer = checkNotNull(
+            f.createPeerConnection(
+                PeerConnection.RTCConfiguration(emptyList()).apply {
+                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                    bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                    tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
+                },
+                events,
+            ),
+        )
+        pcEvents = events
+        events.onLost = { onPeerLost("WebRTC 연결이 끊겼습니다") }
+        events.onConnected = {
+            scope.launch {
+                delay(2_000)
+                if (!closed && !closedByUser && pc === peer) {
+                    val state = runCatching { peer.connectionState() }.getOrNull()
+                    if (state == PeerConnection.PeerConnectionState.DISCONNECTED) onPeerLost("WebRTC 연결이 불안정합니다")
+                }
+            }
+        }
+        peer.setAudioPlayout(true)
+        peer.setAudioRecording(false)
+        checkNotNull(micTrack).let { mic ->
+            peer.addTransceiver(mic, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV))
+        }
+        // Audio-only session with a recvonly video m-line (official SDK behaviour). Vision is sent as gated
+        // input.video.append JPEG frames over the events DataChannel, NOT as a continuous RTP video track.
+        peer.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+        )
+        channel = null
+        notifiedChannel = null
+        channelOpen = CompletableDeferred()
+        val dc = peer.createDataChannel(
+            GeminiLiveProtocol.DATA_CHANNEL_LABEL,
+            DataChannel.Init().apply { ordered = true },
+        )
+        channel = dc
+        dc.registerObserver(dataChannelObserver)
+        pc = peer
+        return peer
+    }
+
+    private fun ensureFactory(): PeerConnectionFactory {
+        factory?.let { return it }
+        initializeOnce(context)
+        val rootEgl = EglBase.create()
+        egl = rootEgl
+        val builder = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(rootEgl.eglBaseContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(rootEgl.eglBaseContext))
+        val device = JavaAudioDeviceModule.builder(context.applicationContext)
+            .setUseHardwareAcousticEchoCanceler(true)
+            .setUseHardwareNoiseSuppressor(true)
+            .createAudioDeviceModule()
+        val created = try {
+            builder.setAudioDeviceModule(device)
+            builder.createPeerConnectionFactory()
+        } finally {
+            device.release()
+        }
+        factory = created
+        return created
+    }
+
+    // ---- DataChannel --------------------------------------------------------------------
+
+    private val dataChannelObserver = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            val dc = channel ?: return
+            when (dc.state()) {
+                DataChannel.State.OPEN -> onChannelOpen(dc)
+                DataChannel.State.CLOSED -> onChannelClosed(dc)
+                else -> Unit
+            }
+        }
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            if (buffer.data.remaining() > 256 * 1024) return
+            val bytes = ByteArray(buffer.data.remaining())
+            buffer.data.get(bytes)
+            handleServerPayload(String(bytes, Charsets.UTF_8))
+        }
+    }
+
+    private fun onChannelOpen(dc: DataChannel) {
+        synchronized(lock) {
+            if (closed || channel !== dc) return
+            if (notifiedChannel === dc) return
+            notifiedChannel = dc
+        }
+        ready = true
+        val first = !everConnected
+        everConnected = true
+        reconnecting = false
+        Log.i(TAG, "Events DataChannel open (first=" + first + ")")
+        channelOpen.complete(Unit)
+        if (first) {
+            scope.launch {
+                if (closed) return@launch
+                microphone.connect()
+                main.post { if (!closed) listener.onConnected(true) }
+            }
+        } else {
+            main.post { if (!closed) listener.onReconnected() }
+        }
+    }
+
+    private fun onChannelClosed(dc: DataChannel) {
+        if (closed || closedByUser) return
+        if (channel !== dc) return
+        if (reconnecting) return
+        ready = false
+        if (serverTerminal) {
+            finishCompleted()
+        } else {
+            onPeerLost("연결이 종료되었습니다")
+        }
+    }
+
+    private fun sendEvent(event: JSONObject): Boolean {
+        val dc = channel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = event.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_DATACHANNEL_MESSAGE_BYTES) return false
+        return runCatching {
+            synchronized(lock) { dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false)) }
+        }.getOrDefault(false)
+    }
+
+    /** Gated DataChannel video lane: ONE JPEG frame (raw < 48 KiB) as `input.video.append`. */
+    override fun sendVideoFrame(jpeg: ByteArray): Boolean {
+        if (!ready || !GeminiLiveProtocol.fitsDataChannel(jpeg)) return false
+        return sendEvent(GeminiLiveProtocol.buildInputVideoAppend(jpeg))
+    }
+
+    /** Discrete text turn (gemini-live-1 only). */
+    override fun sendInputText(text: String): Boolean {
+        if (!ready || GeminiLiveProtocol.isDuplex(settings.model)) return false
+        return sendEvent(GeminiLiveProtocol.buildInputText(text))
+    }
+
+    private fun handleServerPayload(raw: String) {
+        if (closed) return
+        val events = GeminiLiveProtocol.parseServerEvents(raw)
+        for (event in events) {
+            when (event) {
+                is GeminiLiveProtocol.ServerEvent.Connected -> Unit
+                is GeminiLiveProtocol.ServerEvent.Status -> {
+                    when (event.status) {
+                        "idle" -> listener.onTurnIdle()
+                        "completed", "cancelled", "failed" -> serverTerminal = true
+                        else -> Unit
+                    }
+                }
+                GeminiLiveProtocol.ServerEvent.RequiresReconnection -> {
+                    serverTerminal = false
+                    requestReconnect(preemptive = true)
+                }
+                GeminiLiveProtocol.ServerEvent.Completed, GeminiLiveProtocol.ServerEvent.Cancelled -> {
+                    serverTerminal = true
+                    finishCompleted()
+                }
+                is GeminiLiveProtocol.ServerEvent.TranscriptStart -> {
+                    val isUser = event.source == "user"
+                    synchronized(lock) {
+                        tracker.start(event.transcriptId, event.source)
+                        if (isUser) userTranscripts.add(event.transcriptId)
+                    }
+                    if (isUser) listener.onUserSpeechActivity()
+                }
+                is GeminiLiveProtocol.ServerEvent.TranscriptDelta -> {
+                    val isUser: Boolean
+                    val line: GeminiLiveProtocol.TranscriptTracker.Line?
+                    synchronized(lock) {
+                        isUser = userTranscripts.contains(event.transcriptId)
+                        line = if (isUser) null else tracker.delta(event.transcriptId, event.text, event.transcriptionType)
+                    }
+                    if (isUser) {
+                        listener.onUserSpeechActivity()
+                    } else if (line != null) {
+                        listener.onTranscript(line.source, line.text, false)
+                    }
+                }
+                is GeminiLiveProtocol.ServerEvent.TranscriptStop -> {
+                    val wasUser: Boolean
+                    val line: GeminiLiveProtocol.TranscriptTracker.Line?
+                    synchronized(lock) {
+                        wasUser = userTranscripts.remove(event.transcriptId)
+                        line = if (wasUser) null else tracker.stop(event.transcriptId)
+                    }
+                    if (wasUser) listener.onUserSpeechEnd()
+                    else if (line != null) listener.onTranscript(line.source, line.text, true)
+                }
+                GeminiLiveProtocol.ServerEvent.Interrupted -> {
+                    listener.onInterrupted()
+                    // output.interrupted means the user started talking over the model → speech-onset frame.
+                    listener.onUserSpeechActivity()
+                }
+                is GeminiLiveProtocol.ServerEvent.FunctionCall -> {
+                    val request = ToolCallRequest(event.callId, event.name, event.arguments)
+                    listener.onFunctionCallQueued()
+                    tools.execute {
+                        try {
+                            if (closed) return@execute
+                            val result: JSONObject = try {
+                                toolRunner(request)
+                            } catch (e: Exception) {
+                                JSONObject().put("ok", false).put("error", "exception")
+                                    .put("message", e.message ?: "tool failed")
+                            }
+                            if (closed) return@execute
+                            val isError = !result.optBoolean("ok", false)
+                            sendEvent(GeminiLiveProtocol.buildFunctionResult(request.id, request.name, isError, result))
+                        } finally {
+                            if (!closed) listener.onFunctionCallCompleted()
+                        }
+                    }
+                }
+                is GeminiLiveProtocol.ServerEvent.ServerError -> {
+                    val message = GeminiLiveProtocol.serverErrorFor(event.code, event.message)
+                    val quota = event.code.lowercase().let {
+                        it.contains("rate_limit") || it.contains("quota") || it.contains("too_many")
+                    }
+                    if (quota) finish(message) else main.post { if (!closed) listener.onStatus(message) }
+                }
+            }
+        }
+    }
+
+    // ---- Reconnection (interaction.requires_reconnection / unexpected drop) --------------
+
+    private fun onPeerLost(reason: String) {
+        if (closed || closedByUser || reconnecting) return
+        if (!everConnected) {
+            finish(reason)
+            return
+        }
+        requestReconnect(preemptive = false)
+    }
+
+    private fun requestReconnect(preemptive: Boolean) {
+        if (closed || closedByUser || reconnecting) return
+        val id = interactionId ?: return
+        reconnecting = true
+        ready = false
+        main.post {
+            if (!closed) listener.onStatus(if (preemptive) "세션을 이어서 다시 연결합니다" else "연결이 끊겨 재연결 중…")
+        }
+        scope.launch {
+            var lastError: Exception? = null
+            for (attempt in 1..MAX_RECONNECT_ATTEMPTS) {
+                if (closed || closedByUser) return@launch
+                try {
+                    disposePeerConnection()
+                    connectWebRtc(id, firstTime = false)
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    Log.w(TAG, "Reconnect attempt $attempt failed: " + e.javaClass.simpleName)
+                    disposePeerConnection()
+                    delay(400L * attempt)
+                }
+            }
+            if (lastError != null && !closed && !closedByUser) {
+                reconnecting = false
+                finish(
+                    when (lastError) {
+                        is HttpStatus -> GeminiLiveProtocol.httpErrorFor(lastError.code, settings.model)
+                        is TimeoutCancellationException -> "재연결 시간이 초과되었습니다. 다시 시도하세요."
+                        else -> "세션 재연결에 실패했습니다. 다시 시도하세요."
+                    },
+                )
+            }
+        }
+    }
+
+    private fun disposePeerConnection() {
+        ready = false
+        notifiedChannel = null
+        channelOpen = CompletableDeferred()
+        runCatching { channel?.unregisterObserver() }
+        runCatching { channel?.close() }
+        runCatching { channel?.dispose() }
+        channel = null
+        runCatching { pc?.dispose() }
+        pc = null
+        pcEvents = null
+    }
+
+    // ---- Finish / close -----------------------------------------------------------------
+
+    private fun finishCompleted() {
+        if (closed) return
+        closed = true
+        ready = false
+        notifyClosed("세션이 종료되었습니다")
+        scope.launch { cleanup() }
+    }
+
+    private fun finish(reason: String) {
+        if (closedByUser) return
+        if (!finishGuard.compareAndSet(false, true)) return
+        closed = true
+        ready = false
+        notifyClosed(reason)
+        scope.launch { cleanup() }
+    }
+
+    private fun notifyClosed(message: String) {
+        main.post { listener.onClosed(message) }
+    }
+
+    private fun cleanup() {
+        if (!cleanGuard.compareAndSet(false, true)) return
+        main.removeCallbacksAndMessages(null)
+        disposePeerConnection()
+        runCatching { micTrack?.dispose() }
+        micTrack = null
+        runCatching { audioSource?.dispose() }
+        audioSource = null
+        runCatching { factory?.dispose() }
+        factory = null
+        runCatching { egl?.release() }
+        egl = null
+        runCatching { http.dispatcher.executorService.shutdown() }
+        runCatching { http.connectionPool.evictAll() }
+        tools.shutdownNow()
+        worker.close()
+    }
+
+    override fun close() {
+        if (closed) {
+            closedByUser = true
+            return
+        }
+        closedByUser = true
+        closed = true
+        ready = false
+        // Politely complete the server-side interaction, then dispose the local WebRTC stack.
+        runCatching { sendEvent(GeminiLiveProtocol.buildInteractionComplete()) }
+        main.postDelayed({ scope.launch { cleanup() } }, 120L)
+    }
+}

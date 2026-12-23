@@ -33,10 +33,30 @@ class SkydiveWindows : AccessibilityService() {
         return super.onUnbind(intent)
     }
     override fun onInterrupt() { SkydiveForeground.active?.end() }
+    /** Incremented whenever the focused window's structure, text, scroll or focus changes. */
+    @Volatile var contentVersion: Long = 0L
+        private set
+    @Volatile var lastContentAt: Long = 0L
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val active = SkydiveForeground.active ?: return
-        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) active.interruptInput()
-        active.observe()
+        // Ignore our own overlays (AX map, confirmation card) so they never look like content changes.
+        if (event.packageName?.toString() == packageName) return
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> active.onUserTouch()
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                contentVersion++
+                lastContentAt = android.os.SystemClock.uptimeMillis()
+                active.onWindowContentChanged()
+            }
+        }
     }
 
     // The non-interactive pill outlives the foreground session.
@@ -82,7 +102,7 @@ class SkydiveWindows : AccessibilityService() {
     }
 
     data class Target(val id: Int, val app: String, val keyboard: Int?, val editor: AccessibilityNodeInfo?,
-                      val input: Binding? = null)
+                      val input: Binding? = null, val root: AccessibilityNodeInfo? = null)
     fun target(): Target? {
         if (instance !== this || getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked ||
             !getSystemService(PowerManager::class.java)!!.isInteractive) return null
@@ -106,7 +126,7 @@ class SkydiveWindows : AccessibilityService() {
         val field = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (field != null && (field.isPassword || SkydiveEditor.sensitive(field.inputType))) return null
         return Target(focused.id, pkg, all.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.id,
-            field?.takeIf { it.isEditable }, input)
+            field?.takeIf { it.isEditable }, input, root)
     }
 }
 

@@ -1,109 +1,291 @@
 package inc.`fun`.joyride.skydive
 
 import android.accessibilityservice.AccessibilityService
-import android.app.*
-import android.content.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.os.*
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
 import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.R
 import inc.`fun`.joyride.StartWidget
+import inc.`fun`.joyride.live.AccessibilityAxReader
+import inc.`fun`.joyride.live.AxSnapshot
+import inc.`fun`.joyride.live.GeminiLiveSession
+import inc.`fun`.joyride.live.LiveEngine
+import inc.`fun`.joyride.live.OpenRouterFallbackSession
+import inc.`fun`.joyride.live.GeminiLiveSettings
+import inc.`fun`.joyride.live.GeminiLiveToolExecutor
+import inc.`fun`.joyride.live.OnDemandScreenCapture
+import inc.`fun`.joyride.live.OnDemandVisionGate
+import inc.`fun`.joyride.live.VisionMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
 
-class SkydiveForeground : android.app.Service() {
+/**
+ * Foreground session host for the Gemini Live WebRTC engine (+ optional OpenRouter :free easter-egg
+ * fallback). Keeps Joyride's overlays, accessibility service, widget and Quick Settings tile intact.
+ *
+ * Screen sharing (MediaProjection) stays warm for the whole session, but outbound frames are GATED by
+ * OnDemandVisionGate: 0 frames while idle, 1 frame on speech onset, 1 frame per settled UI action.
+ */
+class SkydiveForeground : Service() {
     companion object {
         private val current = MutableStateFlow<SkydiveForeground?>(null)
         val session = current.asStateFlow()
         val active get() = current.value
+        private const val TAG = "Joyride"
+        private const val HOLD_LIMIT_MS = 10_000L
+        private const val ANNOUNCEMENT_MS = 6_500L
     }
+
     private val main = Handler(Looper.getMainLooper())
-    private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
-        .use { it.readText() }) }
-    private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
-    private val deadline = Runnable { end("Connection timed out") }
-    private val start = SystemClock.elapsedRealtime()
+    private val startedAt = SystemClock.elapsedRealtime()
     private lateinit var ax: SkydiveWindows
     private lateinit var screen: Rect
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
-    private var peer: SkydivePeer? = null
-    private var microphone: SessionMicrophone? = null
-    internal val muted get() = microphone?.muted
+    private var executor: GeminiLiveToolExecutor? = null
+    private var live: LiveEngine? = null
+    private var vision: OnDemandScreenCapture? = null
+    private var settings: GeminiLiveSettings? = null
     private var target: SkydiveWindows.Target? = null
-    private var serial = 0L
-    private var w = 0
-    private var h = 0
-    private var count = 0
-    // Use the encoder clock. Main-thread delivery can batch several callbacks.
-    private var secondStart = 0L
-    private var inSecond = 0
-    private var peak = 0
-    @Volatile var generation = -1L
+    private var transcriptHide: Runnable? = null
+    private var continuousMode = false
+
+    internal val muted get() = live?.muted
+    internal var axOverlayVisible: Boolean = false
         private set
+
+    /** Number of screen frames actually transmitted in this session (0-FPS idle should keep this tiny). */
+    val framesSent: Long get() = vision?.framesSent ?: 0L
+
     private val locked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
     }
-    override fun onBind(intent: Intent?) = null
+
+    private val continuousTicker = object : Runnable {
+        override fun run() {
+            if (active !== this@SkydiveForeground || !continuousMode) return
+            vision?.onContinuousTick()
+            main.postDelayed(this, 1_000L)
+        }
+    }
+
+    private val sessionListener = object : GeminiLiveSession.Listener {
+        override fun onConnected(first: Boolean) {
+            main.post {
+                if (active !== this@SkydiveForeground) return@post
+                controls?.connected(true)
+                vision?.start()
+                if (first) {
+                    MainActivity.update(if (muted == true) getString(R.string.microphone_muted) else getString(R.string.listening))
+                    Log.i(TAG, "Gemini Live WebRTC connected in ${SystemClock.elapsedRealtime() - startedAt} ms")
+                }
+                if (axOverlayVisible) controls?.showAxMap(executor?.snapshot()?.text)
+                observe()
+                if (continuousMode) {
+                    main.removeCallbacks(continuousTicker)
+                    main.postDelayed(continuousTicker, 1_000L)
+                }
+            }
+        }
+
+        override fun onReconnected() {
+            main.post {
+                if (active !== this@SkydiveForeground) return@post
+                MainActivity.update(getString(R.string.listening))
+            }
+        }
+
+        override fun onStatus(text: String) {
+            main.post { if (active === this@SkydiveForeground) MainActivity.update(text) }
+        }
+
+        override fun onInterrupted() {
+            main.post {
+                if (active !== this@SkydiveForeground) return@post
+                transcriptHide?.let(main::removeCallbacks)
+                controls?.hideTranscript()
+                MainActivity.update(getString(R.string.listening))
+            }
+        }
+
+        override fun onTranscript(source: String, text: String, isFinal: Boolean) {
+            if (source != "model" || text.isBlank()) return
+            main.post {
+                if (active !== this@SkydiveForeground) return@post
+                transcriptHide?.let(main::removeCallbacks)
+                controls?.showTranscript(text.takeLast(140))
+                if (isFinal) {
+                    val hide = Runnable { controls?.hideTranscript() }
+                    transcriptHide = hide
+                    main.postDelayed(hide, 2_800L)
+                }
+            }
+        }
+
+        override fun onUserSpeechActivity() {
+            vision?.onUserSpeechActivity()
+        }
+
+        override fun onUserSpeechEnd() {
+            vision?.onUserSpeechEnd()
+        }
+
+        override fun onTurnIdle() {
+            vision?.onTurnIdle()
+        }
+
+        override fun onFunctionCallQueued() {
+            vision?.onFunctionCallQueued()
+        }
+
+        override fun onFunctionCallCompleted() {
+            vision?.onFunctionCallCompleted()
+        }
+
+        override fun onMicrophoneStatus(resId: Int) {
+            main.post { if (active === this@SkydiveForeground) MainActivity.update(getString(resId)) }
+        }
+
+        override fun onClosed(message: String) {
+            main.post { if (active === this@SkydiveForeground) end(message) }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "stop") { end(); stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == "stop") {
+            end()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (active != null) return START_NOT_STICKY
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
-        val task = intent?.getStringExtra("task")
         val access = SkydiveWindows.instance
-        if (access == null || task == null || projection == null) { stopSelf(); return START_NOT_STICKY }
+        if (access == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val prefs = GeminiLiveSettings(this)
+        val geminiKey = prefs.apiKey()
+        val openRouterKey = prefs.openRouterKey()
+        val useFallback = prefs.openRouterFallbackEnabled && !openRouterKey.isNullOrBlank()
+        if (!useFallback && geminiKey.isNullOrBlank()) {
+            MainActivity.update("Gemini Live API 키를 먼저 설정하세요.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        settings = prefs
         ax = access
         ax.dismissEndAlert()
         val manager = getSystemService(NotificationManager::class.java)!!
         manager.createNotificationChannel(NotificationChannel("session", getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         val note = Notification.Builder(this, "session").setSmallIcon(R.drawable.notification_cursor)
-            .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
+            .setContentTitle(getString(R.string.session_active)).setContentText(getString(R.string.session_notification_detail))
             .setContentIntent(stop).setOngoing(true).build()
-        val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
-        microphone = if (task.isEmpty()) SessionMicrophone(
-            record = { enabled, applied -> peer?.setRecording(enabled, applied) },
-            status = { if (active === this) MainActivity.update(getString(it)) }
-        ) else null
+        val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+            (if (projection != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
+        startForeground(1, note, types)
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
         try {
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-            controls = SkydiveOverlays(ax, timing.getJSONObject("overlay").getLong("announcementMs"))
-            gesture = SkydiveGesture(ax, screen, controls!!, timing.getJSONObject("input").getLong("skydiveHoldMs"))
+            controls = SkydiveOverlays(ax, ANNOUNCEMENT_MS)
+            gesture = SkydiveGesture(ax, screen, controls!!, HOLD_LIMIT_MS)
+            axOverlayVisible = prefs.showAxOverlay
+            continuousMode = prefs.visionMode == VisionMode.CONTINUOUS
+            val toolExecutor = GeminiLiveToolExecutor(
+                ax,
+                gesture!!,
+                controls!!,
+                screen,
+                object : GeminiLiveToolExecutor.Callbacks {
+                    override fun onSnapshot(snapshot: AxSnapshot?) {
+                        if (axOverlayVisible) controls?.showAxMap(snapshot?.text) else controls?.hideAxMap()
+                    }
+                    override fun onCaptureFrame(force: Boolean) {
+                        vision?.captureActionFrame(force)
+                    }
+                    override fun onStatus(text: String) {
+                        main.post { controls?.announce(text) }
+                    }
+                    override fun axOverlayEnabled(): Boolean = axOverlayVisible
+                },
+            )
+            executor = toolExecutor
+            val session: LiveEngine = if (useFallback) {
+                OpenRouterFallbackSession(
+                    context = applicationContext,
+                    settings = prefs,
+                    apiKey = openRouterKey!!,
+                    listener = sessionListener,
+                    toolRunner = { call -> toolExecutor.execute(call) },
+                    snapshotProvider = { toolExecutor.snapshot(force = true) },
+                )
+            } else {
+                GeminiLiveSession(
+                    context = applicationContext,
+                    settings = prefs,
+                    apiKey = geminiKey!!,
+                    listener = sessionListener,
+                    toolRunner = { call -> toolExecutor.execute(call) },
+                )
+            }
+            live = session
+            vision = OnDemandScreenCapture(
+                context = applicationContext,
+                ax = ax,
+                projectionData = projection,
+                screenWidth = screen.width(),
+                screenHeight = screen.height(),
+                profileProvider = { prefs.visionProfile },
+                gate = OnDemandVisionGate(prefs.visionMode),
+                sendFrame = { jpeg -> session.sendVideoFrame(jpeg) },
+                onStats = { count ->
+                    main.post {
+                        if (active === this@SkydiveForeground) {
+                            MainActivity.update(getString(R.string.listening) + " · 화면 프레임 ${count}장 전송")
+                        }
+                    }
+                },
+            )
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
-            check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
-            main.postDelayed(deadline, handshake.toLong())
-            main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
-        } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
+            // Start from a known place, like the original Joyride: the launcher.
+            runCatching { ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) }
+            session.connect()
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini Live start failed: " + e.javaClass.simpleName)
+            end("Gemini Live 세션을 시작하지 못했습니다. 다시 시도하세요.")
+        }
         return START_NOT_STICKY
     }
 
-    fun connected(voice: Boolean) {
+    fun onWindowContentChanged() {
         if (active !== this) return
-        main.removeCallbacks(deadline)
-        controls?.connected(voice)
-        if (voice) microphone?.connect() else MainActivity.update(getString(R.string.working))
+        executor?.onWindowContentChanged()
         observe()
-        Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
     }
 
-    internal fun setMicrophoneMuted(value: Boolean) {
-        if (active === this) microphone?.mute(value)
-    }
-
-    private fun captureSize() = SkydiveVideo.captureSize(screen.width(), screen.height())
+    fun onUserTouch() = Unit
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -117,110 +299,68 @@ class SkydiveForeground : android.app.Service() {
         val next = runCatching { ax.target() }.getOrNull()
         if (!resized && target == next) return
         if (resized) {
-            // The gesture mapper shares this Rect. Invalidate old coordinates even
-            // when the same app and focused view survive rotation.
+            // The gesture mapper shares this Rect; invalidate old coordinates on rotation.
             screen.set(bounds)
-            w = 0
-            h = 0
-            peer?.resize(captureSize())
+            executor?.invalidate()
+            vision?.resize(bounds.width(), bounds.height())
         }
         controls?.targetChanged(next != null)
         target = next
-        interruptInput()
     }
 
-    fun interruptInput() {
-        generation = if (target == null) -1L else ++serial
-        gesture?.cancel()
-        peer?.interrupt()
+    internal fun setMicrophoneMuted(value: Boolean) {
+        if (active !== this) return
+        live?.setMicrophoneMuted(value)
     }
 
-    fun frame(epoch: Long, stamp: Long, width: Int, height: Int): Boolean {
-        if (active !== this || epoch != generation || epoch < 0) return false
-        // The encoder can still have a picture from the previous orientation queued.
-        if ((width > height) != (screen.width() > screen.height())) return false
-        if (w != 0 && (w != width || h != height)) {
-            end("Video resolution changed")
-            return false
-        }
-        w = width
-        h = height
-        if (stamp - secondStart >= 1000) {
-            secondStart = stamp
-            inSecond = 0
-        }
-        peak = maxOf(peak, ++inSecond)
-        if (++count == 1) Log.i("Joyride", "First picture ${w}x$h in ${SystemClock.elapsedRealtime()-start} ms")
-        return true
-    }
-
-    fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
-        if (active !== this) return done(false)
-        if (method == "drag" && p.optString("phase") == "cancel") {
-            gesture?.cancel(p.optLong("gesture_id", -1))
-            return done(true)
-        }
-        observe()
-        val window = target ?: return done(false)
-        if (p.optLong("input_window", -1) != generation || w == 0) return done(false)
-        // Shortcuts and typing can start an action without moving the pointer.
-        if (method == "press_key" || method == "type_text") controls?.dismissGreeting()
-        try {
-            when (method) {
-                "skydive_label" -> done(controls?.announce(p.getString("text")) == true)
-                "skydive_ink" -> done(controls?.draw(p, w, h) == true)
-                "type_text" -> done(SkydiveEditor.apply(ax, window, p, p.getString("text")))
-                "press_key" -> done(when (p.getString("key").lowercase()) {
-                    "back","esc","escape","browser_back","browserback","alt+left" ->
-                        ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                    "spotlight" -> {
-                        val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
-                        val pkg = home?.activityInfo?.packageName ?: return done(false)
-                        ax.startActivity(Intent(Intent.ACTION_ALL_APPS).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        true
-                    }
-                    else -> SkydiveEditor.apply(ax, window, p, null)
-                })
-                else -> gesture!!.apply(method, p, w, h, done)
+    internal fun setAxOverlayVisible(value: Boolean) {
+        if (active !== this) return
+        axOverlayVisible = value
+        settings?.showAxOverlay = value
+        if (value) {
+            main.post {
+                val snap = executor?.snapshot(force = true) ?: AccessibilityAxReader.snapshot(
+                    ax, screen.width(), screen.height(), SystemClock.uptimeMillis(),
+                )
+                controls?.showAxMap(snap?.text)
             }
-        } catch (_: Exception) { done(false) }
+        } else {
+            controls?.hideAxMap()
+        }
     }
 
-    fun end(reason: String? = null, timedOut: Boolean = false, accessDenied: Boolean = false) {
+    fun end(reason: String? = null, timedOut: Boolean = false) {
         if (active !== this) return
         current.value = null
-        ax.clearBinding()
-        generation = -1
         main.removeCallbacksAndMessages(null)
-        gesture?.cancel()
-        unregisterReceiver(locked)
-        peer?.close()
+        transcriptHide = null
+        runCatching { unregisterReceiver(locked) }
+        vision?.close()
+        vision = null
+        live?.close()
+        live = null
+        executor?.close()
+        executor = null
         val pillShown = try {
             timedOut && reason != null && controls?.showEndPill(reason) == true
         } catch (e: RuntimeException) {
-            Log.w("Joyride", "Could not show timeout message", e)
+            Log.w(TAG, "Could not show timeout message", e)
             false
         }
         if (!pillShown) controls?.close()
+        controls = null
+        gesture = null
         StartWidget.refresh(this)
-        if (reason == null && count > 0) StartWidget.sessionCompleted(this)
-        if (accessDenied) {
-            MainActivity.skydiveDenied()
-            // We sent the user home for startup. Don't interrupt another app
-            // if they moved on while waiting for the server.
-            runCatching {
-                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                val launcher = packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
-                if (launcher != null && ax.target()?.app == launcher) {
-                    ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-            }.onFailure { Log.w("Joyride", "Could not return to Joyride") }
-        } else MainActivity.update(reason.orEmpty())
         val message = reason ?: "Session ended"
-        if (reason != null && !pillShown && !accessDenied) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
-        Log.i("Joyride", "$message · $count usable frames · peak $peak in one second")
+        MainActivity.update(reason.orEmpty())
+        if (reason != null && !pillShown) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+        Log.i(TAG, "$message · ${SystemClock.elapsedRealtime() - startedAt} ms · frames sent: ${framesSent}")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
-    override fun onDestroy() { end(); super.onDestroy() }
+
+    override fun onDestroy() {
+        end()
+        super.onDestroy()
+    }
 }

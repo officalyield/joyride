@@ -1,5 +1,5 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="app_name" translatable="false">Joyride</string>
+    <string name="app_name" translatable="false">Joyride Gemini</string>
     <string name="skydive_access_title">Skydive isn\'t available on your account</string>
     <string name="skydive_access_detail">Skydive is available with ChatGPT Pro in supported regions outside the EU, Switzerland and the UK. <a href="https://openai.com/index/meet-skydive/">Learn&#160;more</a></string>
     <string name="switch_account">Switch account or workspace</string>
@@ -7,7 +7,7 @@
     <string name="controls_wait">Connecting to Joyride Controls…</string>
     <string name="controls_timeout">Joyride Controls didn’t connect. Tap Start to try again.</string>
     <string name="controls_hint">Tap %1$s.\nBlocked? Return to Joyride.</string>
-    <string name="home_credit">An experiment by <a href="https://x.com/fundotinc">fun.inc</a>\nNot affiliated with OpenAI</string>
+    <string name="home_credit" formatted="false">Based on Joyride by fun.inc · MIT License\nGemini Live edition · Not affiliated with Google</string>
     <string name="more_options">More options</string>
     <string name="replay_setup">Replay setup</string>
     <string name="sign_out">Sign out</string>
@@ -49,4 +49,12 @@
     <string name="return_to_finish">Return to Joyride to finish signing in. You can close this tab.</string>
     <string name="login_cancelled">Sign-in didn’t complete. Return to Joyride to try again.</string>
     <string name="pill_timeout">Max session length hit</string>
+
+    <!-- Gemini Live fork -->
+    <string name="gemini_settings">Gemini Live settings</string>
+    <string name="change_api_key">Change Gemini API key</string>
+    <string name="clear_api_key">Delete Gemini API key</string>
+    <string name="ax_overlay_show">Show AX screen map</string>
+    <string name="ax_overlay_hide">Hide AX screen map</string>
+    <string name="session_notification_detail">Tap to end the Gemini Live session</string>
 </resources>
