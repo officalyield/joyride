@@ -397,9 +397,9 @@ internal class GeminiSettingsView(
         )
         body.addView(
             context.fieldRow(
-                "화면 전송 모드 (무료 등급 절약)",
+                "화면 전송 모드 (실시간 1 FPS 기본)",
                 visionModeSpinner,
-                "On-Demand(기본): 화면 공유는 계속 유지하지만 프레임은 사용자가 말을 시작할 때와 작업(도구 호출) 중에만 1장씩 전송합니다. 유휴 상태에서는 0프레임.",
+                "Continuous 1 FPS(기본): 세션이 연결되자마자 화면 프레임을 매초(1000ms) 실시간으로 전송합니다 (화면이 그대로여도 하트비트 프레임). On-Demand: 말을 시작할 때와 작업 중에만 1장씩 전송해 무료 등급 할당량을 아끼는 수동 옵션.",
             ),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) },
         )
@@ -407,7 +407,7 @@ internal class GeminiSettingsView(
             context.fieldRow(
                 "화면 화질 프로필 (JPEG)",
                 visionProfileSpinner,
-                "프레임 해상도/품질(640~1024px, q60~72, 48 KiB 이하 자동 압축). 화면이 그대로면 해시 비교로 전송을 건너뜁니다.",
+                "프레임 해상도/품질(640~1024px, q60~72, 48 KiB 이하 자동 압축). 1 FPS 모드는 매초 하트비트 프레임을 전송하고, On-Demand만 동일 화면 해시 비교로 전송을 건너뜁니다.",
             ),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) },
         )

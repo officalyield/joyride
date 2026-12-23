@@ -42,8 +42,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * Foreground session host for the Gemini Live WebRTC engine (+ optional OpenRouter :free easter-egg
  * fallback). Keeps Joyride's overlays, accessibility service, widget and Quick Settings tile intact.
  *
- * Screen sharing (MediaProjection) stays warm for the whole session, but outbound frames are GATED by
- * OnDemandVisionGate: 0 frames while idle, 1 frame on speech onset, 1 frame per settled UI action.
+ * Screen sharing (MediaProjection) stays warm for the whole session. In the default CONTINUOUS mode
+ * OnDemandScreenCapture streams a fresh JPEG every 1000 ms from the moment the session connects
+ * (real-time 1 FPS heartbeat, no waiting for speech/tools). ON_DEMAND remains a manual option.
  */
 class SkydiveForeground : Service() {
     companion object {
@@ -53,6 +54,8 @@ class SkydiveForeground : Service() {
         private const val TAG = "Joyride"
         private const val HOLD_LIMIT_MS = 10_000L
         private const val ANNOUNCEMENT_MS = 6_500L
+        /** Keep a spoken caption readable for ~3.5 s after speech stops (never wipe it on an interrupt). */
+        private const val TRANSCRIPT_HOLD_MS = 3_500L
         /** Accidental quick screen-off (power blip) can come back; only a real lock ends the session. */
         private const val SCREEN_OFF_GRACE_MS = 1_500L
     }
@@ -71,13 +74,16 @@ class SkydiveForeground : Service() {
     private var settings: GeminiLiveSettings? = null
     private var target: SkydiveWindows.Target? = null
     private var transcriptHide: Runnable? = null
+    private var lastTranscriptAt = 0L
     private var continuousMode = false
+    /** Shared speakerphone/audio route for all 3 engines (restored on end()). */
+    private var audioRouter: AudioRouter? = null
 
     internal val muted get() = live?.muted
     internal var axOverlayVisible: Boolean = false
         private set
 
-    /** Number of screen frames actually transmitted in this session (0-FPS idle should keep this tiny). */
+    /** Number of screen frames actually transmitted in this session (continuous 1 FPS keeps a steady count). */
     val framesSent: Long get() = vision?.framesSent ?: 0L
 
     private val locked = object : BroadcastReceiver() {
@@ -95,14 +101,6 @@ class SkydiveForeground : Service() {
 
     private val screenOffEnd = Runnable { if (active === this@SkydiveForeground) end("Screen locked") }
 
-    private val continuousTicker = object : Runnable {
-        override fun run() {
-            if (active !== this@SkydiveForeground || !continuousMode) return
-            vision?.onContinuousTick()
-            main.postDelayed(this, 1_000L)
-        }
-    }
-
     private val sessionListener = object : GeminiLiveSession.Listener {
         override fun onConnected(first: Boolean) {
             main.post {
@@ -115,9 +113,11 @@ class SkydiveForeground : Service() {
                 }
                 if (axOverlayVisible) controls?.showAxMap(executor?.snapshot()?.text)
                 observe()
+                audioRouter?.reapply()
+                main.postDelayed({ if (active === this@SkydiveForeground) audioRouter?.reapply() }, 350L)
                 if (continuousMode) {
-                    main.removeCallbacks(continuousTicker)
-                    main.postDelayed(continuousTicker, 1_000L)
+                    // Continuous 1 FPS: first heartbeat frame immediately, then one every 1000 ms.
+                    vision?.startContinuous()
                 }
             }
         }
@@ -125,8 +125,12 @@ class SkydiveForeground : Service() {
         override fun onReconnected() {
             main.post {
                 if (active !== this@SkydiveForeground) return@post
-                // Drop stale pending tool/utterance gate state so vision returns to 0-FPS idle cleanly.
+                // Drop stale pending tool/utterance gate state so the gate cannot stick after a reconnect.
                 vision?.onSessionReconnected()
+                if (continuousMode) vision?.startContinuous()
+                // Re-apply speakerphone routing after WebRTC/Bidi audio restarts.
+                audioRouter?.reapply()
+                main.postDelayed({ if (active === this@SkydiveForeground) audioRouter?.reapply() }, 350L)
                 MainActivity.update(getString(R.string.listening))
             }
         }
@@ -138,8 +142,16 @@ class SkydiveForeground : Service() {
         override fun onInterrupted() {
             main.post {
                 if (active !== this@SkydiveForeground) return@post
-                transcriptHide?.let(main::removeCallbacks)
-                controls?.hideTranscript()
+                // Don't wipe a caption that just appeared: an interruption (barge-in/echo) can fire mid-greeting.
+                // Keep it readable for ~3.5 s after speech stops instead of flashing away within 1 second.
+                val recentlyTranscribed = lastTranscriptAt > 0L &&
+                    SystemClock.uptimeMillis() - lastTranscriptAt < TRANSCRIPT_HOLD_MS
+                if (recentlyTranscribed) scheduleTranscriptHide(TRANSCRIPT_HOLD_MS)
+                else {
+                    transcriptHide?.let(main::removeCallbacks)
+                    transcriptHide = null
+                    controls?.hideTranscript()
+                }
                 MainActivity.update(getString(R.string.listening))
             }
         }
@@ -149,12 +161,10 @@ class SkydiveForeground : Service() {
             main.post {
                 if (active !== this@SkydiveForeground) return@post
                 transcriptHide?.let(main::removeCallbacks)
-                controls?.showTranscript(text.takeLast(140))
-                if (isFinal) {
-                    val hide = Runnable { controls?.hideTranscript() }
-                    transcriptHide = hide
-                    main.postDelayed(hide, 2_800L)
-                }
+                transcriptHide = null
+                lastTranscriptAt = SystemClock.uptimeMillis()
+                controls?.showTranscript(text.trim().takeLast(160))
+                if (isFinal) scheduleTranscriptHide(TRANSCRIPT_HOLD_MS)
             }
         }
 
@@ -178,6 +188,11 @@ class SkydiveForeground : Service() {
             vision?.onFunctionCallCompleted()
         }
 
+        override fun onStallNudgeSent() {
+            // Push the current screenshot right alongside the silent nudge (never skipped).
+            vision?.requestImmediateFrame()
+        }
+
         override fun onToolCallBadge(text: String) {
             main.post {
                 if (active !== this@SkydiveForeground) return@post
@@ -196,6 +211,16 @@ class SkydiveForeground : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun scheduleTranscriptHide(delayMs: Long) {
+        transcriptHide?.let(main::removeCallbacks)
+        val hide = Runnable {
+            transcriptHide = null
+            controls?.hideTranscript()
+        }
+        transcriptHide = hide
+        main.postDelayed(hide, delayMs)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
@@ -241,6 +266,8 @@ class SkydiveForeground : Service() {
             return START_NOT_STICKY
         }
         current.value = this
+        // Route all session audio to the loudspeaker (speakerphone) unless a headset is connected.
+        audioRouter = AudioRouter(this).also { it.start() }
         registerReceiver(
             locked,
             IntentFilter().apply {
@@ -290,6 +317,7 @@ class SkydiveForeground : Service() {
                     listener = sessionListener,
                     toolRunner = { call -> toolExecutor.execute(call) },
                     snapshotProvider = { toolExecutor.snapshot(force = true) },
+                    freshFrameRequester = { vision?.requestImmediateFrame() },
                 )
                 GeminiLiveProtocol.isFreeBidi(model) -> GeminiBidiLiveSession(
                     context = applicationContext,
@@ -431,6 +459,9 @@ class SkydiveForeground : Service() {
         current.value = null
         main.removeCallbacksAndMessages(null)
         transcriptHide = null
+        lastTranscriptAt = 0L
+        audioRouter?.stop()
+        audioRouter = null
         runCatching { unregisterReceiver(locked) }
         // Capture before nulling the pipeline (the getter reads `vision`).
         val sentFrames = vision?.framesSent ?: 0L

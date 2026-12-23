@@ -325,6 +325,13 @@ class GeminiLiveProtocolTest {
         assertTrue(prompt.contains("same turn"))
         assertTrue("must give a concrete Korean example", prompt.contains("open_app(package_or_name=\"youtube\")"))
         assertTrue(prompt.contains("refresh_screen"))
-        assertTrue("must not model speech-only '설정 열게요'", !prompt.contains("like \"설정 열게요\""))
+        assertTrue("must model speech-only '설정 열게요'", !prompt.contains("like \"설정 열게요\""))
+        // Continuous 1 FPS real-time screen: never ask the model to refresh/check the screen first.
+        assertTrue(prompt.contains("live 1 FPS screen stream"))
+        assertTrue(prompt.contains("You can already see the current screen right now"))
+        assertTrue(prompt.contains("NEVER stall or complain about refreshing the screen"))
+        assertFalse("must not tell the model to call refresh_screen first", prompt.contains("call refresh_screen() first"))
+        assertFalse(prompt.contains("call refresh_screen() as your first tool call"))
+        assertFalse(prompt.contains("If you have no fresh tree/screenshot"))
     }
 }

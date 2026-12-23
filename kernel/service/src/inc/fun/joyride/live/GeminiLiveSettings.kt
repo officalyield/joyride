@@ -32,9 +32,30 @@ class GeminiLiveSettings(context: Context) {
         private const val PREF_FPS = "fps_profile"
         private const val PREF_AX_OVERLAY = "show_ax_overlay"
         private const val PREF_VISION_MODE = "vision_mode"
+        private const val PREF_VISION_DEFAULT_MIGRATED = "vision_default_migrated_1fps"
         private const val PREF_CUSTOM_PROMPT = "custom_prompt"
         private const val GCM_TAG_BITS = 128
         private const val IV_BYTES = 12
+
+        /**
+         * One-time prefs migration: devices that stored ON_DEMAND as the old implicit default switch to
+         * CONTINUOUS 1 FPS on update. Returns the mode to write, or null when nothing needs to change.
+         * Once the migration flag is set, a manual ON_DEMAND choice is respected forever after.
+         */
+        fun visionModeAfterMigration(stored: String?, alreadyMigrated: Boolean): VisionMode? =
+            VisionMode.migratedDefault(stored, alreadyMigrated)
+    }
+
+    init {
+        migrateVisionModeTo1Fps()
+    }
+
+    private fun migrateVisionModeTo1Fps() {
+        if (prefs.getBoolean(PREF_VISION_DEFAULT_MIGRATED, false)) return
+        val stored = prefs.getString(PREF_VISION_MODE, null)
+        val editor = prefs.edit().putBoolean(PREF_VISION_DEFAULT_MIGRATED, true)
+        visionModeAfterMigration(stored, alreadyMigrated = false)?.let { editor.putString(PREF_VISION_MODE, it.name) }
+        editor.apply()
     }
 
     private fun secretKey(alias: String = KEY_ALIAS): SecretKey {
@@ -138,9 +159,9 @@ class GeminiLiveSettings(context: Context) {
         get() = VisionProfile.from(prefs.getString(PREF_FPS, VisionProfile.BALANCED.name))
         set(value) = prefs.edit().putString(PREF_FPS, value.name).apply()
 
-    /** ON_DEMAND (default Free-tier quota saver) or optional CONTINUOUS 1 FPS. */
+    /** CONTINUOUS 1 FPS (default real-time live screen) or ON_DEMAND (optional quota saver). */
     var visionMode: VisionMode
-        get() = VisionMode.from(prefs.getString(PREF_VISION_MODE, VisionMode.ON_DEMAND.name))
+        get() = VisionMode.from(prefs.getString(PREF_VISION_MODE, VisionMode.DEFAULT.name))
         set(value) = prefs.edit().putString(PREF_VISION_MODE, value.name).apply()
 
     var showAxOverlay: Boolean

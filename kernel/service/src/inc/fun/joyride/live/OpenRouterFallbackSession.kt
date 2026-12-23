@@ -2,6 +2,7 @@ package inc.`fun`.joyride.live
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -35,8 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Easter-egg fallback for users without Gemini access: OpenRouter **:free** vision models.
  *
  *  - Auto-picks the :free vision model by priority speed > intelligence > audio > live via OpenRouterFreePicker.
- *  - Shared fast path with the Gemini lane: the exact same warm MediaProjection buffer, On-Demand Burst
- *    Vision gate, compact #N AX tree, SafetyGate + overlays (through the same toolRunner).
+ *  - Shared fast path with the Gemini lane: the exact same warm MediaProjection buffer, OnDemandScreenCapture,
+ *    compact #N AX tree, SafetyGate + overlays (through the same toolRunner). Every user turn and every tool
+ *    round attaches the freshest warm-buffer screenshot (forced capture, never gate/hash skipped) + fresh AX tree.
  *  - Persistent OkHttp HTTP/2 client, SSE streaming (`stream: true`) for low first-token latency,
  *    native OpenAI `tools` when the model supports them and strict compact-JSON tool fallback otherwise.
  *  - Zero-stall failover: 429/404/5xx/timeout immediately tries the next ranked :free model and cools the
@@ -51,6 +53,8 @@ internal class OpenRouterFallbackSession(
     private val listener: GeminiLiveSession.Listener,
     private val toolRunner: (ToolCallRequest) -> JSONObject,
     private val snapshotProvider: () -> AxSnapshot?,
+    /** Forces an immediate warm-buffer screenshot outside the vision gate/hash (never skipped). */
+    private val freshFrameRequester: (() -> Unit)? = null,
 ) : LiveEngine {
     companion object {
         private const val TAG = "Joyride"
@@ -130,7 +134,7 @@ internal class OpenRouterFallbackSession(
         }
     }
 
-    /** Frames only arrive here when the On-Demand Burst Vision gate allows one (speech/action). */
+    /** Stores the latest JPEG frame (continuous 1 FPS ticks + forced fresh frames). */
     override fun sendVideoFrame(jpeg: ByteArray): Boolean {
         if (closed || !GeminiLiveProtocol.fitsDataChannel(jpeg)) return false
         latestJpeg = jpeg.copyOf()
@@ -153,6 +157,15 @@ internal class OpenRouterFallbackSession(
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
                 runCatching { tts?.language = Locale.KOREAN }
+                // Always play the spoken answer through the media/loudspeaker path (never stuck on earpiece).
+                runCatching {
+                    tts?.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) = Unit
                     override fun onDone(utteranceId: String?) = onSpeechFinished()
@@ -328,7 +341,8 @@ internal class OpenRouterFallbackSession(
     }
 
     private fun startListening() {
-        if (closed || mutedFlag || processing || listening) return
+        // Never listen while a turn is being processed or TTS is still speaking (no self-echo barge-in).
+        if (closed || mutedFlag || processing || listening || waitForSpeech) return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
@@ -377,8 +391,10 @@ internal class OpenRouterFallbackSession(
     private suspend fun runTurn(userText: String, triggerSpeechFrame: Boolean) {
         val frameBefore = frameSeq
         if (triggerSpeechFrame) main.post { listener.onUserSpeechActivity() }
+        // Always attach the freshest warm-buffer screenshot: force a capture outside the gate/hash.
+        freshFrameRequester?.invoke()
         try {
-            // Wait briefly for the speech-onset warm frame to land; on the first turn wait a bit longer
+            // Wait briefly for the forced fresh frame to land; on the first turn wait a bit longer
             // (screenshot fallback can take up to ~1.6 s) so the model is never blind.
             awaitSpeechFrame(frameBefore, if (latestJpeg == null) 1_800L else 800L)
             val messages = JSONArray()
@@ -419,6 +435,9 @@ internal class OpenRouterFallbackSession(
                             Log.i(TAG, "OpenRouter stall detected, nudging once: " + content.take(40))
                             messages.put(JSONObject().put("role", "assistant").put("content", content))
                             val nudgeContent = JSONArray()
+                            val frameBeforeNudge = frameSeq
+                            freshFrameRequester?.invoke()
+                            awaitSpeechFrame(frameBeforeNudge, 700L)
                             val freshSnap = snapshotProvider()
                             nudgeContent.put(OpenRouterAudio.textPart(stallNudgeText(freshSnap)))
                             latestJpeg?.let {
@@ -466,7 +485,10 @@ internal class OpenRouterFallbackSession(
                             .put("name", call.name).put("content", result.toString()),
                     )
                 }
-                // Fresh warm frame (captured inside the tool callback) + AX diff travel with the tool results.
+                // Fresh forced warm-buffer screenshot (never skipped by gate/hash) + fresh AX tree travel with the tool results.
+                val frameBeforeScreen = frameSeq
+                freshFrameRequester?.invoke()
+                awaitSpeechFrame(frameBeforeScreen, 700L)
                 val fresh = snapshotProvider()
                 val screenContent = JSONArray()
                 screenContent.put(OpenRouterAudio.textPart(screenAfterActionsText(fresh)))

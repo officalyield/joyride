@@ -171,9 +171,9 @@ internal class GeminiLiveToolExecutor(
         val id = GeminiLiveTools.intArg(args, "id", -1, -1, Int.MAX_VALUE)
         if (id < 0) return error("invalid_args", "id 값이 필요합니다")
         val before = snapshot()
-            ?: return error("no_window", "지금 제어할 수 있는 앱 창이 없습니다(잠금 화면이거나 접근성 서비스 연결 안 됨). refresh_screen으로 다시 확인하세요.")
+            ?: return error("no_window", "지금 제어할 수 있는 앱 창이 없습니다(잠금 화면이거나 접근성 서비스 연결 안 됨).")
         val node = before.node(id)
-            ?: return error("not_found", "최신 UI 트리에서 #$id 요소를 찾을 수 없습니다. refresh_screen으로 새 트리를 받으세요.")
+            ?: return error("not_found", "최신 UI 트리에서 #$id 요소를 찾을 수 없습니다. 아래 state.ax의 새 #id를 확인하세요.")
         val w = screen.width().coerceAtLeast(1)
         val h = screen.height().coerceAtLeast(1)
         // AX bounds can extend past the screen edge; clamp the center so the gesture is never rejected.
@@ -525,7 +525,7 @@ internal class GeminiLiveToolExecutor(
             .put("ax", snap?.text ?: "No accessible window right now (screen locked or unsupported window).")
         if (snap != null) state.put("package", snap.packageName).put("elements", snap.nodes.size)
         return JSONObject().put("ok", true)
-            .put("result", "Refreshed screenshot" + (if (snap == null) "" else " and UI tree (${snap.nodes.size} elements)"))
+            .put("result", "Fresh screen frame sent" + (if (snap == null) "" else "; updated UI tree (${snap.nodes.size} elements)"))
             .put("state", state)
     }
 
@@ -554,7 +554,7 @@ internal class GeminiLiveToolExecutor(
         callbacks.onSnapshot(snap)
         val changed = before?.fingerprint != snap?.fingerprint
         val state = JSONObject().put("tree_changed", changed)
-            .put("ax", if (changed && snap != null) snap.text else CompactAxTree.NO_CHANGE)
+            .put("ax", snap?.text ?: "No accessible window right now.")
         return JSONObject().put("ok", true)
             .put("result", "Waited ${waited}ms")
             .put("state", state)
@@ -562,20 +562,19 @@ internal class GeminiLiveToolExecutor(
 
     // ---- Plumbing ----------------------------------------------------------------------
 
-    /** Human/model-readable before→after delta: app switch or screen change caused by the action. */
+    /** Human/model-readable before→after delta: neutral "done"/"screen updated" — never a scary "unchanged" nudge. */
     private fun actionDelta(before: AxSnapshot?, after: AxSnapshot?, changed: Boolean): String {
         val from = before?.packageName
         val to = after?.packageName
         if (from != null && to != null && from != to) return " · 앱 전환: $from → $to"
-        if (changed) return " · 화면 변경됨"
-        return " · 화면 변화 없음"
+        if (changed) return " · screen updated"
+        return " · done"
     }
 
     private fun respond(
         summary: String,
         before: AxSnapshot?,
         waitedMs: Long,
-        alwaysIncludeAx: Boolean = false,
         extra: JSONObject? = null,
     ): JSONObject {
         // Overlap the JPEG encode on the vision thread with the AX tree read on this tool thread.
@@ -605,7 +604,8 @@ internal class GeminiLiveToolExecutor(
         if (snap != null) {
             state.put("package", snap.packageName)
             state.put("elements", snap.nodes.size)
-            state.put("ax", if (changed || alwaysIncludeAx) snap.text else CompactAxTree.NO_CHANGE)
+            // Always return the crisp fresh compact AX tree so the model never thinks it must refresh.
+            state.put("ax", snap.text)
         } else {
             state.put("ax", "No accessible window right now.")
         }

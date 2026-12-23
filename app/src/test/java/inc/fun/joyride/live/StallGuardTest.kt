@@ -18,6 +18,16 @@ class StallGuardTest {
             "바로 실행할게요",
             "One moment please",
             "Let me open YouTube for you",
+            // Screen-refresh stalling excuses (user-reported: "화면 갱신해서 어쩌구... 하면서 이러는데")
+            "화면 갱신해서 확인할게요",
+            "화면을 갱신해서 볼게요",
+            "잠시만요, 화면 새로고침할게요",
+            "화면 다시 확인해 드릴게요",
+            "화면을 확인할게요",
+            "화면이 안 보이네요",
+            "지금 화면이 보이지 않아요",
+            "Let me refresh the screen for you",
+            "I can't see the screen right now",
         )) {
             assertTrue("must detect stall: $phrase", StallGuard.isStallPhrase(phrase))
         }
@@ -34,6 +44,24 @@ class StallGuardTest {
         )) {
             assertFalse("must not nudge a finished action: $phrase", StallGuard.isStallPhrase(phrase))
         }
+    }
+
+    @Test fun greetingAndHelpOffersAreNeverStalls() {
+        // The initial greeting must never trigger the stall nudge (that caused the "안녕하세 안녕하세" loop).
+        for (phrase in listOf(
+            "안녕하세요. 무엇을 도와드릴까요?",
+            "안녕하세요!",
+            "안녕하세요, 무엇을 도와드릴게요?",
+            "안녕하세요. 무엇을 도와드릴",
+            "반갑습니다! 뭐 도와드릴까요?",
+            "무엇을 도와드릴까요?",
+            "도움이 필요하세요?",
+            "Hello! How can I help you?",
+        )) {
+            assertFalse("greeting must not be nudged: $phrase", StallGuard.isStallPhrase(phrase))
+        }
+        // A greeting followed by an action promise with no tool call is still a stall.
+        assertTrue(StallGuard.isStallPhrase("안녕하세요, 지금 바로 할게요"))
     }
 
     @Test fun nudgeOnlyFiresWhenZeroToolsAndNotAlreadyNudged() {

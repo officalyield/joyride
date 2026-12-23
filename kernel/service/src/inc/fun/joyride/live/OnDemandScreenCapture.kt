@@ -25,17 +25,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-Demand Burst Vision capture pipeline (Default: Free-tier quota saver).
+ * Live screen capture pipeline (default: Continuous 1 FPS real-time stream).
  *
  *  - MediaProjection + VirtualDisplay + ImageReader keep the LATEST screen frame warm in memory for the
- *    whole session (0 ms grab, no Accessibility screenshot rate limit). Frames are NEVER streamed
- *    continuously: only [VisionGate] decisions turn a warm frame into a DataChannel `input.video.append`.
+ *    whole session (0 ms grab, no Accessibility screenshot rate limit).
  *  - If MediaProjection is unavailable/not granted (or stopped mid-session) it falls back gracefully to
  *    AccessibilityService.takeScreenshot(displayId).
- *  - Every frame is scaled to VisionProfile.maxSide, hash-deduplicated (FrameHash), JPEG-encoded to
- *    raw < 48 KiB (derived from the 64 KiB SCTP DataChannel cap) and sent as ONE `input.video.append` event.
- *  - Idle: 0 frames sent. Speech onset: 1 frame. Each settled UI action: 1 frame (if changed) + AX state.
- *  - Optional CONTINUOUS mode: 1 FPS ticks.
+ *  - Every frame is scaled to VisionProfile.maxSide, JPEG-encoded to raw < 48 KiB (derived from the
+ *    64 KiB SCTP DataChannel cap) and sent as ONE `input.video.append` event.
+ *  - CONTINUOUS (default): the real-time 1 FPS loop starts on the vision thread as soon as the session
+ *    connects and sends a fresh JPEG heartbeat every 1000 ms even when the screen is identical — it never
+ *    waits for speech or tool state and never hash-skips.
+ *  - ON_DEMAND (optional): hash-deduplicated frames only on speech onset / UI actions / refresh_screen.
  */
 internal class OnDemandScreenCapture(
     private val context: Context,
@@ -63,6 +64,7 @@ internal class OnDemandScreenCapture(
     @Volatile private var lastJpegBytes = 0
 
     // All fields below are confined to the vision HandlerThread.
+    private var started = false
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -70,6 +72,22 @@ internal class OnDemandScreenCapture(
     private var fallbackMode = projectionData == null
     private var lastSentSignature: ByteArray? = null
     private var lastScreenshotAttemptAt = 0L
+
+    /** Self-scheduling 1 FPS loop on the vision thread: sends every 1000 ms measured from the last frame. */
+    private val continuousRunnable = object : Runnable {
+        override fun run() {
+            if (closed || gate.mode != VisionMode.CONTINUOUS) return
+            val now = SystemClock.uptimeMillis()
+            val decision = gate.onContinuousTick(now)
+            if (decision.send) {
+                val sent = attempt(now, decision.trigger, force = true)
+                // A failed send (reconnect/first warm frame not ready) retries after a full second, never a hot loop.
+                handler.postDelayed(this, if (sent) 20L else 1_000L)
+            } else {
+                handler.postDelayed(this, decision.retryAfterMs.coerceIn(20L, 1_000L))
+            }
+        }
+    }
 
     val framesSent: Long get() = framesSentCount
     val lastFrameBytes: Int get() = lastJpegBytes
@@ -84,10 +102,11 @@ internal class OnDemandScreenCapture(
         }
     }
 
-    /** Start keeping the latest screen frame warm (called right after the events DataChannel opens). */
+    /** Start keeping the latest screen frame warm (called right after the connection opens). */
     fun start() {
         handler.post {
-            if (closed) return@post
+            if (closed || started) return@post
+            started = true
             val data = projectionData
             if (data != null) {
                 try {
@@ -239,13 +258,33 @@ internal class OnDemandScreenCapture(
         handler.post { if (!closed) gate.reset() }
     }
 
-    /** Optional CONTINUOUS mode tick (1 FPS); no-op in ON_DEMAND. */
-    fun onContinuousTick() {
+    /**
+     * Starts the real-time 1 FPS loop (idempotent). Called from the session host as soon as the session
+     * connects on BOTH the paid WebRTC engine and the free-tier Bidi WebSocket engine; the first frame
+     * fires immediately, then one fresh frame every 1000 ms regardless of speech/tool state.
+     */
+    fun startContinuous() {
+        handler.post {
+            if (closed || gate.mode != VisionMode.CONTINUOUS) return@post
+            handler.removeCallbacks(continuousRunnable)
+            handler.post(continuousRunnable)
+        }
+    }
+
+    /** Backwards-compatible entry point: ensures the continuous 1 FPS loop is running. */
+    fun onContinuousTick() = startContinuous()
+
+    /**
+     * Forces one fresh frame right now, outside the gate and without hash dedupe. Used for OpenRouter
+     * turns/tool rounds and stall nudges so the screenshot attached is always the current screen.
+     */
+    fun requestImmediateFrame() {
         handler.post {
             if (closed) return@post
             val now = SystemClock.uptimeMillis()
-            val decision = gate.onContinuousTick(now)
-            if (decision.send) attempt(now, decision.trigger, force = true)
+            gate.onTaskStart()
+            attempt(now, VisionTrigger.REFRESH_SCREEN, force = true)
+            gate.onTaskEnd(SystemClock.uptimeMillis())
         }
     }
 
@@ -281,6 +320,7 @@ internal class OnDemandScreenCapture(
             val signature = signatureOf(scaled)
             val changed = FrameHash.changed(lastSentSignature, signature, profile.diffThreshold)
             val continuous = trigger == VisionTrigger.CONTINUOUS
+            // CONTINUOUS heartbeat frames are never skipped (even when identical); on-demand frames skip unchanged screens.
             if (!force && !continuous && !changed) {
                 gate.onFrameAttempt(SystemClock.uptimeMillis(), trigger, sent = false)
                 return false

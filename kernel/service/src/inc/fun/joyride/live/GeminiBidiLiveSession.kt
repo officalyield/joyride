@@ -41,7 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    systemInstruction, tools: [{ functionDeclarations }], inputAudioTranscription, outputAudioTranscription } }`
  *  - Audio in: AudioRecord 16 kHz mono PCM16 (`VOICE_COMMUNICATION` + AcousticEchoCanceler when available)
  *    → `realtimeInput.audio` (`audio/pcm;rate=16000`) in 40 ms chunks. Mute sends `audioStreamEnd`.
- *  - Video in: the exact same On-Demand Burst Vision gate → gated JPEG frames as `realtimeInput.video` (`image/jpeg`).
+ *  - Video in: the shared OnDemandScreenCapture continuous 1 FPS loop (default) → a fresh JPEG
+ *    `realtimeInput.video` (`image/jpeg`) every 1000 ms from the moment the session connects;
+ *    ON_DEMAND stays available as a manual option.
  *  - Audio out: AudioTrack 24 kHz mono PCM16 low-latency streaming ← `serverContent.modelTurn.parts[].inlineData`;
  *    flushed immediately on `interrupted`.
  *  - Tools: `toolCall.functionCalls[]` → the shared [GeminiLiveToolExecutor] (P0 cursor glide, 70 ms click,
@@ -72,6 +74,13 @@ internal class GeminiBidiLiveSession(
         private const val INPUT_END_DELAY_MS = 1_200L
         private const val STALL_CHECK_DELAY_MS = 500L
         private const val SCREEN_CONTEXT_INTERVAL_MS = 1_200L
+        /** Tail after the last played audio chunk during which the model is still considered "speaking". */
+        private const val PLAYBACK_TAIL_MS = 300L
+        /** Self-echo barge-in loop detection: N interruptions within this window → hold mic upload briefly. */
+        private const val ECHO_LOOP_WINDOW_MS = 4_000L
+        private const val ECHO_LOOP_THRESHOLD = 2
+        private const val ECHO_GUARD_MS = 2_000L
+        private const val ECHO_TAIL_MS = 350L
 
         /** Shared HTTP/2 pooled client: TLS handshake is reused across sessions. */
         private val http: OkHttpClient by lazy {
@@ -127,6 +136,15 @@ internal class GeminiBidiLiveSession(
     @Volatile private var turnNudged: Boolean = false
     @Volatile private var lastTurnEndAt: Long = 0L
     @Volatile private var lastScreenContextAt: Long = 0L
+    /** Last time a PCM chunk was written to AudioTrack (speaker output). */
+    @Volatile private var lastPlayoutAtMs: Long = 0L
+    /**
+     * When a self-echo interruption loop is detected, mic upload is paused until this uptime deadline
+     * (kept alive across the model's next utterance + 350 ms tail) so the greeting can finish instead
+     * of being cut off by its own speaker echo. Barge-in resumes automatically afterwards.
+     */
+    @Volatile private var echoGuardUntilMs: Long = 0L
+    private val interruptTimes = ArrayDeque<Long>()
 
     private val inputEnd = Runnable { if (!closed) listener.onUserSpeechEnd() }
 
@@ -263,11 +281,27 @@ internal class GeminiBidiLiveSession(
                     if (text.isNotEmpty()) listener.onTranscript("model", text, false)
                 }
                 GeminiLiveProtocol.BidiEvent.Interrupted -> {
+                    val now = SystemClock.uptimeMillis()
+                    var count = 0
+                    val loop = synchronized(lock) {
+                        interruptTimes.addLast(now)
+                        while (interruptTimes.isNotEmpty() && now - interruptTimes.first() > ECHO_LOOP_WINDOW_MS) {
+                            interruptTimes.removeFirst()
+                        }
+                        count = interruptTimes.size
+                        count >= ECHO_LOOP_THRESHOLD
+                    }
+                    if (loop) {
+                        // The model's own speaker output is feeding back into the mic and triggering barge-in.
+                        // Hold mic upload while the restarted utterance plays (plus a short tail).
+                        echoGuardUntilMs = now + ECHO_GUARD_MS
+                        Log.w(TAG, "Bidi self-echo loop detected (interrupted x$count in 4s) — holding mic upload until next utterance ends")
+                    }
                     flushAudioPlayback()
                     val pending = synchronized(lock) { outputTranscript.toString().trim().also { outputTranscript.clear() } }
                     if (pending.isNotEmpty()) listener.onTranscript("model", pending, true)
                     listener.onInterrupted()
-                    // User barged in → speech-onset frame for the On-Demand vision gate.
+                    // User barged in → speech-onset frame for the vision gate.
                     listener.onUserSpeechActivity()
                 }
                 GeminiLiveProtocol.BidiEvent.TurnComplete -> {
@@ -386,6 +420,9 @@ internal class GeminiBidiLiveSession(
      * tap_element(#id) instead of guessing or stalling.
      */
     private fun onUserInput() {
+        // Speaker echo can be transcribed as "user input". Never inject screen context / reset turn
+        // state while the model's own output is still playing (plus 300 ms tail).
+        if (isModelPlaying()) return
         val now = SystemClock.uptimeMillis()
         // A transcription chunk after the previous turn completed starts a new user turn.
         if (now - lastTurnEndAt > 120L) {
@@ -415,7 +452,7 @@ internal class GeminiBidiLiveSession(
             val ax = runCatching { snapshotProvider?.invoke()?.text }.getOrNull()
             val sent = sendRealtime { GeminiLiveProtocol.buildBidiClientContentText(StallGuard.nudgeWithScreen(ax)) }
             Log.i(TAG, "Bidi stall nudge sent=$sent (tools=${turnTools.get()}, ax=${ax?.length ?: 0})")
-            if (sent) listener.onUserSpeechActivity()
+            if (sent) listener.onStallNudgeSent()
         }
     }
 
@@ -458,11 +495,13 @@ internal class GeminiBidiLiveSession(
                     val read = runCatching { reader.read(chunk, 0, chunk.size) }.getOrDefault(-1)
                     if (read < 0) break
                     if (read == 0 || !micEnabled || !ready) continue
+                    // Self-echo guard only: skip upload while the model's restarted utterance plays (+ tail).
+                    if (SystemClock.uptimeMillis() < echoGuardUntilMs) continue
                     val pcm = if (read == chunk.size) chunk.copyOf() else chunk.copyOf(read)
                     sendRealtime { GeminiLiveProtocol.buildBidiRealtimeAudio(pcm) }
                 }
             }, "Gemini-bidi-mic").apply { start() }
-            Log.i(TAG, "Bidi mic capture started (16 kHz PCM16, AEC=${echoCanceler != null})")
+            Log.i(TAG, "Bidi mic capture started (16 kHz PCM16, AEC=${echoCanceler?.enabled == true}, NS=${noiseSuppressor?.enabled == true})")
         } catch (e: Exception) {
             Log.w(TAG, "Bidi mic capture unavailable: " + e.javaClass.simpleName)
             recording = false
@@ -501,7 +540,7 @@ internal class GeminiBidiLiveSession(
             val created = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build(),
                 )
@@ -541,9 +580,23 @@ internal class GeminiBidiLiveSession(
                 }
                 if (chunk != null) {
                     runCatching { output.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING) }
+                    val now = SystemClock.uptimeMillis()
+                    lastPlayoutAtMs = now
+                    // During an active self-echo guard, keep covering the model's next utterance + tail.
+                    if (echoGuardUntilMs > 0L) {
+                        if (now <= echoGuardUntilMs + 1_000L) echoGuardUntilMs = maxOf(echoGuardUntilMs, now + ECHO_TAIL_MS)
+                        else echoGuardUntilMs = 0L
+                    }
                 }
             }
         }, "Gemini-bidi-playback").apply { start() }
+    }
+
+    /** True while model audio is playing or within the 300 ms playback tail. */
+    private fun isModelPlaying(): Boolean {
+        if (!playing) return false
+        val queued = synchronized(audioLock) { audioQueue.isNotEmpty() }
+        return queued || SystemClock.uptimeMillis() - lastPlayoutAtMs < PLAYBACK_TAIL_MS
     }
 
     private fun enqueueAudio(pcm: ByteArray) {

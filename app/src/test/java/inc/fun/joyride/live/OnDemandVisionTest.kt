@@ -7,10 +7,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OnDemandVisionTest {
-    @Test fun defaultModeIsIdleZeroFpsOnDemand() {
+    @Test fun defaultModeIsContinuousOneFpsEvenWhileIdle() {
         val gate = OnDemandVisionGate()
-        assertEquals(VisionMode.ON_DEMAND, gate.mode)
+        assertEquals(VisionMode.CONTINUOUS, gate.mode)
         assertEquals(OnDemandVisionGate.State.IDLE, gate.state)
+        // The very first tick sends immediately after connect; every 1000 ms after that, regardless of speech/tool state.
+        assertTrue(gate.onContinuousTick(0L).send)
+        assertEquals(VisionTrigger.CONTINUOUS, gate.onContinuousTick(0L).trigger)
+        gate.onFrameAttempt(0L, VisionTrigger.CONTINUOUS, sent = true)
+        assertFalse(gate.onContinuousTick(400L).send)
+        assertTrue(gate.onContinuousTick(1_000L).send)
+        gate.onFrameAttempt(1_000L, VisionTrigger.CONTINUOUS, sent = true)
+        // Even while "idle" and unchanged (the capture layer never hash-skips a continuous frame) it keeps sending.
+        assertTrue(gate.onContinuousTick(2_000L).send)
+        gate.onFrameAttempt(2_000L, VisionTrigger.CONTINUOUS, sent = true)
+        assertEquals(3L, gate.framesSent)
+    }
+
+    @Test fun onDemandIsStillSelectableAndIsZeroFpsWhenIdle() {
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
+        assertEquals(VisionMode.ON_DEMAND, gate.mode)
         for (t in listOf(0L, 1_000L, 5_000L, 60_000L)) {
             assertFalse("idle continuous tick must never send in ON_DEMAND", gate.onContinuousTick(t).send)
         }
@@ -18,7 +34,7 @@ class OnDemandVisionTest {
     }
 
     @Test fun speechOnsetSendsExactlyOneFrameAndDebouncesTheSameUtterance() {
-        val gate = OnDemandVisionGate()
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
         val onset = gate.onUserSpeechStart(1_000L)
         assertTrue(onset.send)
         assertEquals(VisionTrigger.SPEECH_ONSET, onset.trigger)
@@ -38,7 +54,7 @@ class OnDemandVisionTest {
     }
 
     @Test fun speechCooldownSkipsANewUtteranceWithinTwoSeconds() {
-        val gate = OnDemandVisionGate()
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
         assertTrue(gate.onUserSpeechStart(1_000L).send)
         gate.onFrameAttempt(1_000L, VisionTrigger.SPEECH_ONSET, sent = true)
         gate.onUserSpeechEnd(1_500L)
@@ -56,7 +72,7 @@ class OnDemandVisionTest {
     }
 
     @Test fun speechOnsetDedupStillConsumesTheCooldownWithoutCountingAFrame() {
-        val gate = OnDemandVisionGate()
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
         assertTrue(gate.onUserSpeechStart(1_000L).send)
         gate.onFrameAttempt(1_000L, VisionTrigger.SPEECH_ONSET, sent = false) // identical screenshot skipped
         assertEquals(0L, gate.framesSent)
@@ -67,7 +83,7 @@ class OnDemandVisionTest {
     }
 
     @Test fun taskActiveSendsOneFramePerActionAndDedupSkipsUnchanged() {
-        val gate = OnDemandVisionGate()
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
         gate.onFunctionCallQueued()
         assertEquals(OnDemandVisionGate.State.TASK_ACTIVE, gate.state)
         gate.onTaskStart()
@@ -95,7 +111,7 @@ class OnDemandVisionTest {
     }
 
     @Test fun turnIdleWithPendingFunctionCallDoesNotReturnToIdleUntilCompleted() {
-        val gate = OnDemandVisionGate()
+        val gate = OnDemandVisionGate(VisionMode.ON_DEMAND)
         gate.onFunctionCallQueued()
         gate.onTaskStart()
         assertTrue(gate.onActionFrameRequest(1_000L).send)
@@ -112,7 +128,7 @@ class OnDemandVisionTest {
         assertEquals(1L, gate.framesSent)
     }
 
-    @Test fun continuousModeIsOptionalOneFps() {
+    @Test fun continuousModeIsOneFpsHeartbeat() {
         val gate = OnDemandVisionGate(VisionMode.CONTINUOUS)
         val first = gate.onContinuousTick(0L)
         assertTrue(first.send)

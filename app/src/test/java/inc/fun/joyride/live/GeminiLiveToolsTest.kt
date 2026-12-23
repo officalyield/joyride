@@ -88,9 +88,18 @@ class GeminiLiveToolsTest {
     @Test fun visionProfilesAndModesHaveSafeDefaults() {
         assertEquals(VisionProfile.BALANCED, VisionProfile.from("balanced"))
         assertEquals(VisionProfile.BALANCED, VisionProfile.from(null))
-        assertEquals(VisionMode.ON_DEMAND, VisionMode.from(null))
-        assertEquals(VisionMode.ON_DEMAND, VisionMode.from("bogus"))
+        assertEquals(VisionMode.CONTINUOUS, VisionMode.DEFAULT)
+        assertEquals(VisionMode.CONTINUOUS, VisionMode.from(null))
+        assertEquals(VisionMode.CONTINUOUS, VisionMode.from("bogus"))
         assertEquals(VisionMode.CONTINUOUS, VisionMode.from("continuous"))
+        assertEquals(VisionMode.ON_DEMAND, VisionMode.from("on_demand"))
+        // One-time migration: old implicit ON_DEMAND default → CONTINUOUS 1 FPS, manual ON_DEMAND kept afterwards.
+        assertEquals(VisionMode.CONTINUOUS, VisionMode.migratedDefault(null, false))
+        assertEquals(VisionMode.CONTINUOUS, VisionMode.migratedDefault("ON_DEMAND", false))
+        assertEquals(null, VisionMode.migratedDefault("bogus", false))
+        assertEquals(null, VisionMode.migratedDefault("CONTINUOUS", false))
+        assertEquals(null, VisionMode.migratedDefault("ON_DEMAND", true))
+        assertEquals(null, VisionMode.migratedDefault(null, true))
         for (profile in VisionProfile.entries) {
             assertTrue(profile.maxSide in 640..1024)
             assertTrue(profile.jpegQuality in 50..85)

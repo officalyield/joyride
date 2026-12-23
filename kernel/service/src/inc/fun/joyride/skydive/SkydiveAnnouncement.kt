@@ -86,6 +86,10 @@ internal class SkydiveAnnouncement(context: Context, private val durationMs: Lon
 
     fun show(value: String, persistent: Boolean = false): Boolean {
         if (!isAttachedToWindow || value.isBlank() || value.length > 8192) return false
+        // A new message cancels any in-flight fade-out so its end action can never dismiss the fresh text.
+        animate().cancel()
+        if (fading) alpha = 1f
+        fading = false
         dots?.cancel()
         dots = null
         if (besideCursor && persistent && value.endsWith("...") && ValueAnimator.areAnimatorsEnabled()) {

@@ -3,6 +3,7 @@ package inc.`fun`.joyride.live
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import inc.`fun`.joyride.skydive.SessionMicrophone
 import kotlinx.coroutines.CompletableDeferred
@@ -88,6 +89,8 @@ internal class GeminiLiveSession(
         fun onFunctionCallCompleted()
         /** Short visible caption for overlays (e.g. `▶ open_app("youtube")`, `⚠ 도구 호출 없음`). */
         fun onToolCallBadge(text: String) {}
+        /** Silent stall nudge was sent — push a fresh screen frame right now alongside the fresh AX tree. */
+        fun onStallNudgeSent() {}
         fun onMicrophoneStatus(resId: Int)
         /** Final termination (not called after a user-initiated close()). */
         fun onClosed(message: String)
@@ -99,6 +102,10 @@ internal class GeminiLiveSession(
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val STALL_CHECK_DELAY_MS = 700L
         private const val MAX_DATACHANNEL_MESSAGE_BYTES = GeminiLiveProtocol.MAX_DATACHANNEL_MESSAGE_BYTES
+        /** Self-echo barge-in loop detection: N interruptions within this window → gate mic upload briefly. */
+        private const val ECHO_LOOP_WINDOW_MS = 4_000L
+        private const val ECHO_LOOP_THRESHOLD = 2
+        private const val ECHO_GUARD_MS = 2_000L
 
         private var initialized = false
 
@@ -174,6 +181,7 @@ internal class GeminiLiveSession(
     private val turnTools = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var turnSeq: Int = 0
     @Volatile private var turnNudged: Boolean = false
+    private val interruptTimes = ArrayDeque<Long>()
 
     @Volatile private var closed = false
     @Volatile private var closedByUser = false
@@ -508,6 +516,22 @@ internal class GeminiLiveSession(
                     }
                 }
                 GeminiLiveProtocol.ServerEvent.Interrupted -> {
+                    val now = SystemClock.uptimeMillis()
+                    var count = 0
+                    val loop = synchronized(lock) {
+                        interruptTimes.addLast(now)
+                        while (interruptTimes.isNotEmpty() && now - interruptTimes.first() > ECHO_LOOP_WINDOW_MS) {
+                            interruptTimes.removeFirst()
+                        }
+                        count = interruptTimes.size
+                        count >= ECHO_LOOP_THRESHOLD
+                    }
+                    if (loop) {
+                        // Speaker echo is barging in on the model's own voice → briefly gate mic upload so
+                        // the restarted utterance can finish; barge-in resumes automatically after.
+                        Log.w(TAG, "WebRTC self-echo loop detected (interrupted x$count in 4s) — gating mic upload for ${ECHO_GUARD_MS}ms")
+                        startEchoGuard(now)
+                    }
                     listener.onInterrupted()
                     // output.interrupted means the user started talking over the model → speech-onset frame.
                     listener.onUserSpeechActivity()
@@ -580,8 +604,38 @@ internal class GeminiLiveSession(
             val sent = sendInputText(StallGuard.nudgeWithScreen(ax))
             Log.i(TAG, "Stall nudge sent=$sent (tools=${turnTools.get()}, ax=${ax?.length ?: 0})")
             if (sent) {
-                // One fresh gated frame so the next model turn also sees the screen.
-                listener.onUserSpeechActivity()
+                // Fresh forced screenshot alongside the fresh AX tree so the next model turn sees the screen.
+                listener.onStallNudgeSent()
+            }
+        }
+    }
+
+    // ---- Echo guard (self-echo restart loop breaker) ------------------------------------
+
+    private fun startEchoGuard(nowMs: Long) {
+        scope.launch {
+            if (closed) return@launch
+            val peer = pc
+            val mic = micTrack
+            if (peer != null && mic != null) {
+                mic.setEnabled(false)
+                peer.setAudioRecording(false)
+            }
+        }
+        main.removeCallbacks(echoRestore)
+        main.postDelayed(echoRestore, ECHO_GUARD_MS)
+    }
+
+    private val echoRestore = Runnable {
+        if (closed || closedByUser) return@Runnable
+        val wantsMic = !microphone.muted
+        scope.launch {
+            if (closed) return@launch
+            val peer = pc
+            val mic = micTrack
+            if (peer != null && mic != null) {
+                mic.setEnabled(wantsMic)
+                if (wantsMic) peer.setAudioRecording(true)
             }
         }
     }
@@ -639,6 +693,7 @@ internal class GeminiLiveSession(
     private fun disposePeerConnection() {
         ready = false
         notifiedChannel = null
+        main.removeCallbacks(echoRestore)
         channelOpen = CompletableDeferred()
         runCatching { channel?.unregisterObserver() }
         runCatching { channel?.close() }
@@ -677,6 +732,7 @@ internal class GeminiLiveSession(
         if (!cleanGuard.compareAndSet(false, true)) return
         // Never wipe the main queue here: the onClosed notification is posted there and removing it
         // would leave the session host stuck in a live state forever. Other callbacks guard on `closed`.
+        main.removeCallbacks(echoRestore)
         disposePeerConnection()
         runCatching { micTrack?.dispose() }
         micTrack = null

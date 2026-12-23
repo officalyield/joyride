@@ -17,7 +17,7 @@ import java.util.Locale
 object StallGuard {
     /** Silent user-turn text sent to the model when a turn ended with 0 tool calls and a stall phrase. */
     const val NUDGE_TEXT: String =
-        "도구 호출 없이 말만 했습니다. 지금 바로 필요한 도구를 호출해 실제로 실행하세요. (말로만 '할게요/기다려' 금지)"
+        "도구 호출 없이 말만 했습니다. 화면은 실시간 1 FPS로 이미 보고 있습니다 — 화면 갱신·확인하겠다는 말 대신 지금 바로 필요한 도구를 호출해 실제로 실행하세요. (말로만 '할게요/기다려' 금지)"
 
     /** Action-promise / stalling phrases (Korean). */
     private val koreanStall = Regex(
@@ -30,7 +30,8 @@ object StallGuard {
             "해\\s*볼게|해볼게|해볼께|해\\s*드릴|해드릴|해보겠|하겠습니다|하겠어요|" +
             "시작할게|진행할게|처리할게|처리해\\s*드릴|켜\\s*드릴|켜드릴|켜볼게|켜\\s*줄게|" +
             "실행할게|실행해\\s*볼|찾아볼게|찾아\\s*볼게|가져올게|가져다\\s*드릴|" +
-            "보여\\s*드릴|보여드릴|바로\\s*(할|열|누|해|실행|켜|보여|가)|갈게요|볼게요" +
+            "보여\\s*드릴|보여드릴|바로\\s*(할|열|누|해|실행|켜|보여|가)|갈게요|볼게요|" +
+            "화면\\s*갱신|화면을\\s*갱신|새로고침|화면\\s*다시|화면을\\s*확인|화면이\\s*안\\s*보|안\\s*보이네|보이지\\s*않" +
             ")",
         RegexOption.IGNORE_CASE,
     )
@@ -39,7 +40,9 @@ object StallGuard {
     private val englishStall = Regex(
         "(one moment|just a (second|sec|moment)|hold on|give me a (sec|second|moment)|" +
             "let me (open|check|see|look|try|do)|i'?ll (open|check|do|try|take|launch|start|handle)|" +
-            "i will (open|check|do|try|launch|start|handle)|right away|working on it)",
+            "i will (open|check|do|try|launch|start|handle)|right away|working on it|" +
+            "refreshing the screen|refresh the screen|refresh screen|let me refresh|i'?ll refresh|" +
+            "can'?t see the screen|cannot see the screen|screen (isn'?t|is not) visible|screen is not showing)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -50,9 +53,22 @@ object StallGuard {
         RegexOption.IGNORE_CASE,
     )
 
+    /**
+     * Pure greeting / help-offer turns ("안녕하세요. 무엇을 도와드릴까요?") must never trigger the stall
+     * watchdog — otherwise the silent nudge re-prompts the model and causes a greeting loop.
+     */
+    private const val HELP_OFFER =
+        "(?:(?:무엇을|무얼|뭘|뭐)\\s*)?도와\\s*드릴(?:까요|게요|까)?|도움이\\s*필요하(?:신가요|세요)|말씀해\\s*주세요"
+    private val pureGreeting = Regex(
+        "^\\s*(?:(?:안녕하세요|안녕하십니까|안녕|반가워요|반갑습니다|반갑네요|어서\\s*오세요|hello|hi|hey)" +
+            "\\s*[,!~.]*\\s*(?:$HELP_OFFER)?|$HELP_OFFER)\\s*[?!~.]*\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun isStallPhrase(text: String?): Boolean {
         val clean = text?.trim().orEmpty()
         if (clean.length < 2) return false
+        if (pureGreeting.matches(clean)) return false
         if (doneRegex.containsMatchIn(clean)) return false
         return koreanStall.containsMatchIn(clean) || englishStall.containsMatchIn(clean)
     }

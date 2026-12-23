@@ -88,7 +88,8 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     /** Live transcript caption of Gemini's spoken answer (persistent until cleared). */
     fun showTranscript(value: String) = onMain { banner.show(value, persistent = true) }
 
-    fun hideTranscript() = onMain { banner.dismiss() }
+    /** Smoothly fades the transcript caption out instead of snapping it away mid-sentence. */
+    fun hideTranscript() = onMain { banner.fadeOut() }
 
     fun showAxMap(text: String?) {
         main.post {

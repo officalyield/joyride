@@ -58,8 +58,12 @@ data class VisionDecision(
 )
 
 /**
- * Pure state machine for On-Demand Burst Vision (default) and optional Continuous 1 FPS.
+ * Pure state machine for Continuous 1 FPS (default) and optional On-Demand Burst Vision.
  *
+ *  CONTINUOUS (default): [onContinuousTick] sends a fresh frame every 1000 ms regardless of speech or
+ *    tool state, and the capture layer never hash-skips a continuous frame (1 FPS heartbeat).
+ *
+ *  ON_DEMAND (optional quota saver):
  *  IDLE (0 FPS, 0 frames)
  *    ── user starts speaking ──▶ SPEECH_ONSET: allow exactly one frame (debounced per utterance +
  *        2 s cooldown across utterances) ──▶ SPEAKING (deltas of the same utterance never send)
@@ -68,7 +72,7 @@ data class VisionDecision(
  *    ── interaction idle & no pending function_call ──▶ IDLE again (0 FPS)
  */
 class OnDemandVisionGate(
-    mode: VisionMode = VisionMode.ON_DEMAND,
+    mode: VisionMode = VisionMode.DEFAULT,
     private val speechCooldownMs: Long = 2_000L,
     private val continuousIntervalMs: Long = 1_000L,
 ) {
@@ -163,7 +167,7 @@ class OnDemandVisionGate(
 
     fun onWaitChangedRequest(): VisionDecision = VisionDecision(true, VisionTrigger.WAIT_CHANGED)
 
-    /** Only used in optional CONTINUOUS mode: 1 FPS. In ON_DEMAND (default) this is always false. */
+    /** CONTINUOUS (default): 1 FPS heartbeat — true every 1000 ms regardless of speech/tool state. In ON_DEMAND this is always false. */
     fun onContinuousTick(nowMs: Long): VisionDecision {
         if (mode != VisionMode.CONTINUOUS) return VisionDecision(false, VisionTrigger.CONTINUOUS)
         val since = if (lastSentAtMs < 0L) Long.MAX_VALUE else nowMs - lastSentAtMs
