@@ -178,6 +178,14 @@ class SkydiveForeground : Service() {
             vision?.onFunctionCallCompleted()
         }
 
+        override fun onToolCallBadge(text: String) {
+            main.post {
+                if (active !== this@SkydiveForeground) return@post
+                controls?.announce(text)
+                MainActivity.update(text)
+            }
+        }
+
         override fun onMicrophoneStatus(resId: Int) {
             main.post { if (active === this@SkydiveForeground) MainActivity.update(getString(resId)) }
         }
@@ -263,7 +271,11 @@ class SkydiveForeground : Service() {
                         capture?.await(2_500L)
                     }
                     override fun onStatus(text: String) {
-                        main.post { controls?.announce(text) }
+                        main.post {
+                            if (active !== this@SkydiveForeground) return@post
+                            controls?.announce(text)
+                            MainActivity.update(text)
+                        }
                     }
                     override fun axOverlayEnabled(): Boolean = axOverlayVisible
                 },
@@ -285,6 +297,7 @@ class SkydiveForeground : Service() {
                     apiKey = geminiKey!!,
                     listener = sessionListener,
                     toolRunner = { call -> toolExecutor.execute(call) },
+                    snapshotProvider = { toolExecutor.snapshot(force = true) },
                 )
                 else -> GeminiLiveSession(
                     context = applicationContext,
@@ -293,6 +306,7 @@ class SkydiveForeground : Service() {
                     listener = sessionListener,
                     toolRunner = { call -> toolExecutor.execute(call) },
                     onPaidTierFailure = { code -> switchToFreeTier(code) },
+                    snapshotProvider = { toolExecutor.snapshot(force = true) },
                 )
             }
             live = session
@@ -388,6 +402,7 @@ class SkydiveForeground : Service() {
                 apiKey = key,
                 listener = sessionListener,
                 toolRunner = { call -> exec.execute(call) },
+                snapshotProvider = { exec.snapshot(force = true) },
             )
             live = bidi
             bidi.connect()

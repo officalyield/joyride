@@ -55,7 +55,7 @@ internal class OpenRouterFallbackSession(
     companion object {
         private const val TAG = "Joyride"
         private const val JSON_MEDIA = "application/json; charset=utf-8"
-        private const val MAX_TOOL_ROUNDS = 6
+        private const val MAX_TOOL_ROUNDS = 8
         private const val MAX_AUDIO_MS = 8_000
         private const val MAX_HISTORY_MESSAGES = 8
 
@@ -378,15 +378,17 @@ internal class OpenRouterFallbackSession(
         val frameBefore = frameSeq
         if (triggerSpeechFrame) main.post { listener.onUserSpeechActivity() }
         try {
-            // Wait briefly for the speech-onset warm frame to land; otherwise use the last warm frame.
-            awaitSpeechFrame(frameBefore)
+            // Wait briefly for the speech-onset warm frame to land; on the first turn wait a bit longer
+            // (screenshot fallback can take up to ~1.6 s) so the model is never blind.
+            awaitSpeechFrame(frameBefore, if (latestJpeg == null) 1_800L else 800L)
             val messages = JSONArray()
             messages.put(JSONObject().put("role", "system").put("content", buildSystemPrompt()))
             synchronized(history) { for (i in 0 until history.size) messages.put(history[i]) }
             val userContent = JSONArray()
             val snap = snapshotProvider()
             userContent.put(OpenRouterAudio.textPart(userPromptText(userText, snap)))
-            latestJpeg?.let { OpenRouterAudio.imagePart(Base64.encodeToString(it, Base64.NO_WRAP)) }
+            // BUG FIX: the speech-onset screenshot was built but never added to the user message.
+            latestJpeg?.let { userContent.put(OpenRouterAudio.imagePart(Base64.encodeToString(it, Base64.NO_WRAP))) }
             if (currentModelAudio) {
                 val maxBytes = OpenRouterAudio.SAMPLE_RATE * OpenRouterAudio.BYTES_PER_SAMPLE * (MAX_AUDIO_MS / 1000)
                 val pcm = ring.lastBytes(maxBytes)
@@ -395,14 +397,39 @@ internal class OpenRouterFallbackSession(
             messages.put(JSONObject().put("role", "user").put("content", userContent))
 
             var finalSpoken = false
+            var nudged = false
             for (round in 0 until MAX_TOOL_ROUNDS) {
                 if (closed) return
-                val turn = requestWithFailover(messages) ?: break
+                val rawTurn = requestWithFailover(messages) ?: break
+                // Some :free models support native tools yet still emit the tool call as JSON text in
+                // `content` (fenced ```json, {"tool":...}, {"name":...} or <tool_call>...</tool_call>).
+                // Normalize that text into real tool calls on EVERY round instead of speaking the JSON.
+                val turn = if (rawTurn.toolCalls.isEmpty()) {
+                    OpenRouterFreePicker.parseTextOnlyTurn(rawTurn.content)
+                } else rawTurn
                 if (turn.toolCalls.isEmpty()) {
-                    if (turn.content.isNotBlank()) {
+                    val content = turn.content
+                    if (content.isNotBlank()) {
+                        // Stall watchdog: a spoken promise with zero tool calls ("지금 바로 할게요",
+                        // "조금만 기다려 주세요", "확인해 볼게요"...) is NOT a final answer. Re-prompt ONCE
+                        // with a fresh AX tree + screenshot so the model must call a real tool.
+                        if (!nudged && StallGuard.shouldNudge(content, 0, false)) {
+                            nudged = true
+                            listener.onToolCallBadge(StallGuard.noToolBadge(content))
+                            Log.i(TAG, "OpenRouter stall detected, nudging once: " + content.take(40))
+                            messages.put(JSONObject().put("role", "assistant").put("content", content))
+                            val nudgeContent = JSONArray()
+                            val freshSnap = snapshotProvider()
+                            nudgeContent.put(OpenRouterAudio.textPart(stallNudgeText(freshSnap)))
+                            latestJpeg?.let {
+                                nudgeContent.put(OpenRouterAudio.imagePart(Base64.encodeToString(it, Base64.NO_WRAP)))
+                            }
+                            messages.put(JSONObject().put("role", "user").put("content", nudgeContent))
+                            continue
+                        }
                         remember("user", userText)
-                        remember("assistant", turn.content)
-                        speak(turn.content)
+                        remember("assistant", content)
+                        speak(content)
                         finalSpoken = true
                     }
                     break
@@ -457,8 +484,8 @@ internal class OpenRouterFallbackSession(
         }
     }
 
-    private suspend fun awaitSpeechFrame(previousSeq: Long) {
-        val deadline = SystemClock.uptimeMillis() + 800L
+    private suspend fun awaitSpeechFrame(previousSeq: Long, timeoutMs: Long = 800L) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (!closed && frameSeq == previousSeq && SystemClock.uptimeMillis() < deadline) {
             kotlinx.coroutines.delay(20L)
         }
@@ -474,10 +501,17 @@ internal class OpenRouterFallbackSession(
     private fun buildSystemPrompt(): String {
         val base = GeminiLiveSystemPrompt.forUser(settings.customPrompt)
         return base + "\n\nOPENROUTER FREE FALLBACK\n" +
-            "You run through an OpenRouter :free model. Use the provided function tools when available; " +
-            "after each action you receive a fresh screen JPEG and compact #N Accessibility UI tree. " +
-            "Speak very briefly. If tool calling is unavailable, reply with exactly one JSON object: " +
-            "{\"tool\":\"name\",\"arguments\":{...}} or {\"speak\":\"...\"}."
+            "You run through an OpenRouter :free model. Native function tools are declared. " +
+            "When the user asks for an action, return the tool call in this same message — never a plain-text " +
+            "promise like '지금 바로 할게요' or '조금만 기다려 주세요' with no tool call. " +
+            "If native tool calling is not possible, reply with ONLY one compact JSON object and nothing else: " +
+            "{\"tool\":\"name\",\"arguments\":{...}}. After each action you receive a fresh screen JPEG and " +
+            "compact #N Accessibility UI tree. Speak very briefly."
+    }
+
+    private fun stallNudgeText(snap: AxSnapshot?): String {
+        val ax = snap?.let { "Current screen UI tree (${it.packageName}, ${it.nodes.size} elements):\n" + it.text }
+        return StallGuard.nudgeWithScreen(ax)
     }
 
     private fun userPromptText(userText: String, snap: AxSnapshot?): String {
@@ -564,7 +598,7 @@ internal class OpenRouterFallbackSession(
                         settings.openRouterModel = modelId
                         listener.onStatus("OpenRouter :free · " + modelId)
                     }
-                    return if (!supportsTools) OpenRouterFreePicker.parseTextOnlyTurn(turn.content) else turn
+                    return turn
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "OpenRouter $modelId failed: " + e.javaClass.simpleName)

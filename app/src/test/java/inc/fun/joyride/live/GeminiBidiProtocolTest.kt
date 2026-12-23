@@ -113,6 +113,10 @@ class GeminiBidiProtocolTest {
         val turn = text.getJSONArray("turns").getJSONObject(0)
         assertEquals("user", turn.getString("role"))
         assertEquals("설정 열어줘", turn.getJSONArray("parts").getJSONObject(0).getString("text"))
+
+        // realtimeInput.text carries the compact AX tree context into the live session
+        val axText = GeminiLiveProtocol.buildBidiRealtimeText("#1 [Button] \"설정\" (500,300)").getJSONObject("realtimeInput")
+        assertEquals("#1 [Button] \"설정\" (500,300)", axText.getString("text"))
     }
 
     @Test fun toolResponseMatchesFunctionCallIds() {
@@ -178,6 +182,12 @@ class GeminiBidiProtocolTest {
         assertEquals(200, toolCall.calls[1].args.getInt("ms"))
         assertEquals("refresh_screen", toolCall.calls[2].name)
         assertTrue(toolCall.calls[2].id.isNotBlank())
+
+        // tolerate `arguments` instead of `args` (object or JSON string)
+        val alt = GeminiLiveProtocol.parseBidiServerMessage(
+            """{"toolCall":{"functionCalls":[{"id":"c9","name":"open_app","arguments":{"package_or_name":"youtube"}}]}}""",
+        ).single() as GeminiLiveProtocol.BidiEvent.ToolCall
+        assertEquals("youtube", alt.calls.single().args.getString("package_or_name"))
 
         val cancel = GeminiLiveProtocol.parseBidiServerMessage(
             """{"toolCallCancellation":{"ids":["c1","c2"]}}""",

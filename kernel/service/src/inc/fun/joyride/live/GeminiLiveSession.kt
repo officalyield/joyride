@@ -68,6 +68,8 @@ internal class GeminiLiveSession(
      * (e.g. switches to the free-tier gemini-4-live WebSocket session) so this engine closes quietly.
      */
     private val onPaidTierFailure: ((httpCode: Int) -> Boolean)? = null,
+    /** Fresh compact AX snapshot used for the silent stall-recovery nudge. */
+    private val snapshotProvider: (() -> AxSnapshot?)? = null,
 ) : LiveEngine {
 
     interface Listener {
@@ -84,6 +86,8 @@ internal class GeminiLiveSession(
         fun onTurnIdle()
         fun onFunctionCallQueued()
         fun onFunctionCallCompleted()
+        /** Short visible caption for overlays (e.g. `▶ open_app("youtube")`, `⚠ 도구 호출 없음`). */
+        fun onToolCallBadge(text: String) {}
         fun onMicrophoneStatus(resId: Int)
         /** Final termination (not called after a user-initiated close()). */
         fun onClosed(message: String)
@@ -93,6 +97,7 @@ internal class GeminiLiveSession(
         private const val TAG = "Joyride"
         private const val JSON_MEDIA = "application/json; charset=utf-8"
         private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val STALL_CHECK_DELAY_MS = 700L
         private const val MAX_DATACHANNEL_MESSAGE_BYTES = GeminiLiveProtocol.MAX_DATACHANNEL_MESSAGE_BYTES
 
         private var initialized = false
@@ -164,6 +169,11 @@ internal class GeminiLiveSession(
     private val finishGuard = AtomicBoolean(false)
     private val cleanGuard = AtomicBoolean(false)
     private val userTranscripts = HashSet<String>()
+
+    // Per-turn stall watchdog state (reset when the user starts a new utterance).
+    private val turnTools = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var turnSeq: Int = 0
+    @Volatile private var turnNudged: Boolean = false
 
     @Volatile private var closed = false
     @Volatile private var closedByUser = false
@@ -466,7 +476,10 @@ internal class GeminiLiveSession(
                         tracker.start(event.transcriptId, event.source)
                         if (isUser) userTranscripts.add(event.transcriptId)
                     }
-                    if (isUser) listener.onUserSpeechActivity()
+                    if (isUser) {
+                        beginNewUserTurn()
+                        listener.onUserSpeechActivity()
+                    }
                 }
                 is GeminiLiveProtocol.ServerEvent.TranscriptDelta -> {
                     val isUser: Boolean
@@ -489,7 +502,10 @@ internal class GeminiLiveSession(
                         line = if (wasUser) null else tracker.stop(event.transcriptId)
                     }
                     if (wasUser) listener.onUserSpeechEnd()
-                    else if (line != null) listener.onTranscript(line.source, line.text, true)
+                    else if (line != null) {
+                        listener.onTranscript(line.source, line.text, true)
+                        scheduleStallCheck(line.text)
+                    }
                 }
                 GeminiLiveProtocol.ServerEvent.Interrupted -> {
                     listener.onInterrupted()
@@ -497,6 +513,7 @@ internal class GeminiLiveSession(
                     listener.onUserSpeechActivity()
                 }
                 is GeminiLiveProtocol.ServerEvent.FunctionCall -> {
+                    turnTools.incrementAndGet()
                     val request = ToolCallRequest(event.callId, event.name, event.arguments)
                     listener.onFunctionCallQueued()
                     tools.execute {
@@ -510,7 +527,11 @@ internal class GeminiLiveSession(
                             }
                             if (closed) return@execute
                             val isError = !result.optBoolean("ok", false)
-                            sendEvent(GeminiLiveProtocol.buildFunctionResult(request.id, request.name, isError, result))
+                            val sent = sendEvent(GeminiLiveProtocol.buildFunctionResult(request.id, request.name, isError, result))
+                            if (!sent) {
+                                Log.w(TAG, "function_result NOT sent (DataChannel not open) for ${request.name}")
+                                main.post { if (!closed) listener.onStatus("도구 결과를 서버로 보내지 못했습니다 — 연결 상태를 확인하세요") }
+                            }
                         } finally {
                             if (!closed) listener.onFunctionCallCompleted()
                         }
@@ -524,6 +545,43 @@ internal class GeminiLiveSession(
                     }
                     if (quota) finish(message) else main.post { if (!closed) listener.onStatus(message) }
                 }
+            }
+        }
+    }
+
+    // ---- Stall watchdog (shared StallGuard) ---------------------------------------------
+
+    private fun beginNewUserTurn() {
+        turnSeq += 1
+        turnTools.set(0)
+        turnNudged = false
+    }
+
+    /**
+     * Called when a model transcript line finished. Waits briefly (a function_call can trail the speech
+     * by a few hundred ms); if the turn ended up with 0 tool calls and only a promise/stall phrase,
+     * sends ONE silent text nudge with a fresh AX tree so the model immediately calls the tool.
+     * gemini-live-1 supports discrete text `input`; gemini-live-duplex-1 rejects it, so duplex only
+     * shows the diagnostic badge.
+     */
+    private fun scheduleStallCheck(text: String) {
+        val seq = turnSeq
+        scope.launch {
+            delay(STALL_CHECK_DELAY_MS)
+            if (closed || seq != turnSeq) return@launch
+            if (!StallGuard.shouldNudge(text, turnTools.get(), turnNudged)) return@launch
+            turnNudged = true
+            main.post { if (!closed) listener.onToolCallBadge(StallGuard.noToolBadge(text)) }
+            if (GeminiLiveProtocol.isDuplex(settings.model)) {
+                Log.i(TAG, "Stall detected (duplex has no text input, badge only): " + text.take(40))
+                return@launch
+            }
+            val ax = runCatching { snapshotProvider?.invoke()?.text }.getOrNull()
+            val sent = sendInputText(StallGuard.nudgeWithScreen(ax))
+            Log.i(TAG, "Stall nudge sent=$sent (tools=${turnTools.get()}, ax=${ax?.length ?: 0})")
+            if (sent) {
+                // One fresh gated frame so the next model turn also sees the screen.
+                listener.onUserSpeechActivity()
             }
         }
     }

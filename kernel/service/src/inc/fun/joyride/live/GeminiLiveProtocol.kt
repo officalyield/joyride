@@ -241,15 +241,23 @@ object GeminiLiveProtocol {
         data class ServerError(val code: String, val message: String) : ServerEvent
     }
 
-    /** Frames are either a single JSON event or a batch `{ "events": [ ... ] }`. */
+    /** Frames are either a single JSON event, a batch `{ "events": [ ... ] }`, or a raw JSON array `[ ... ]`. */
     fun parseServerEvents(raw: String): List<ServerEvent> {
+        val text = raw.trim()
+        val events = ArrayList<ServerEvent>()
+        if (text.startsWith("[")) {
+            val array = runCatching { JSONArray(text) }.getOrNull() ?: return emptyList()
+            for (i in 0 until array.length()) {
+                array.optJSONObject(i)?.let { ev -> parseSingleEvent(ev)?.let(events::add) }
+            }
+            return events
+        }
         val root = try {
-            JSONObject(raw)
+            JSONObject(text)
         } catch (_: Exception) {
             return emptyList()
         }
         val batch = root.optJSONArray("events")
-        val events = ArrayList<ServerEvent>()
         if (batch != null) {
             for (i in 0 until batch.length()) {
                 batch.optJSONObject(i)?.let { ev -> parseSingleEvent(ev)?.let(events::add) }
@@ -261,7 +269,8 @@ object GeminiLiveProtocol {
     }
 
     private fun parseSingleEvent(obj: JSONObject): ServerEvent? {
-        val type = obj.optString("event_type", "")
+        // Tolerate both `event_type` (v1beta wire field) and a shorter `type` alias.
+        val type = obj.optString("event_type", "").ifBlank { obj.optString("type", "") }
         return when (type) {
             "interaction.connected" -> ServerEvent.Connected(
                 obj.optString("interaction_id", "").takeIf { it.isNotBlank() },
@@ -287,12 +296,7 @@ object GeminiLiveProtocol {
                 if (id.isBlank()) null else ServerEvent.TranscriptStop(id)
             }
             "output.interrupted" -> ServerEvent.Interrupted
-            "function_call" -> {
-                val callId = obj.optString("call_id", "")
-                val name = obj.optString("name", "")
-                if (callId.isBlank() || name.isBlank()) null
-                else ServerEvent.FunctionCall(callId, name, parseArguments(obj))
-            }
+            "function_call", "functionCall", "tool_call" -> parseFunctionCall(obj)
             "error" -> {
                 val error = obj.optJSONObject("error") ?: obj
                 ServerEvent.ServerError(
@@ -304,14 +308,37 @@ object GeminiLiveProtocol {
         }
     }
 
-    /** Function-call arguments may arrive as an object or as a JSON-encoded string; tolerate both. */
-    private fun parseArguments(obj: JSONObject): JSONObject {
-        obj.optJSONObject("arguments")?.let { return it }
-        val raw = obj.optString("arguments", "").trim()
-        if (raw.startsWith("{")) {
-            runCatching { JSONObject(raw) }.getOrNull()?.let { return it }
+    /**
+     * `function_call` may arrive flat (`{event_type, call_id, name, arguments}`) or nested
+     * (`{event_type:"function_call", function_call:{id, name, args}}`). Accept `call_id` OR `id`,
+     * `arguments` OR `args` (object or JSON string), and never drop a callable event because an id is missing.
+     */
+    private fun parseFunctionCall(obj: JSONObject): ServerEvent.FunctionCall? {
+        val nested = obj.optJSONObject("function_call") ?: obj.optJSONObject("functionCall") ?: obj.optJSONObject("tool_call")
+        val src = nested ?: obj
+        val other = if (nested != null) obj else null
+        val name = src.optString("name", "").trim().ifBlank { other?.optString("name", "")?.trim().orEmpty() }
+        if (name.isBlank()) return null
+        val callId = sequenceOf(
+            src.optString("call_id", ""),
+            src.optString("id", ""),
+            other?.optString("call_id", "").orEmpty(),
+            other?.optString("id", "").orEmpty(),
+        ).map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: "call_local_${System.nanoTime()}"
+        val args = parseArguments(src) ?: other?.let { parseArguments(it) } ?: JSONObject()
+        return ServerEvent.FunctionCall(callId, name, args)
+    }
+
+    /** Function-call arguments may be `arguments` or `args`, as an object or a JSON-encoded string. */
+    private fun parseArguments(obj: JSONObject): JSONObject? {
+        for (key in arrayOf("arguments", "args", "parameters")) {
+            obj.optJSONObject(key)?.let { return it }
+            val raw = obj.optString(key, "").trim()
+            if (raw.startsWith("{")) {
+                runCatching { JSONObject(raw) }.getOrNull()?.let { return it }
+            }
         }
-        return JSONObject()
+        return null
     }
 
     // ---- Transcripts --------------------------------------------------------------------
@@ -531,6 +558,10 @@ object GeminiLiveProtocol {
             ),
         )
 
+    /** realtimeInput.text: low-latency text context (e.g. the compact AX tree) streamed into the live session. */
+    fun buildBidiRealtimeText(text: String): JSONObject =
+        JSONObject().put("realtimeInput", JSONObject().put("text", text))
+
     /** Sent when the microphone is muted so the server knows the audio stream paused. */
     fun buildBidiAudioStreamEnd(): JSONObject =
         JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true))
@@ -594,9 +625,10 @@ object GeminiLiveProtocol {
                     val call = array.optJSONObject(i) ?: continue
                     val name = call.optString("name", "").trim()
                     if (name.isEmpty()) continue
-                    val id = call.optString("id", "").ifBlank { "call_$i" }
+                    val id = call.optString("id", "").ifBlank { call.optString("call_id", "") }.ifBlank { "call_$i" }
                     val args = call.optJSONObject("args")
-                        ?: runCatching { JSONObject(call.optString("args", "{}")) }.getOrNull()
+                        ?: call.optJSONObject("arguments")
+                        ?: runCatching { JSONObject(call.optString("args", call.optString("arguments", "{}"))) }.getOrNull()
                         ?: JSONObject()
                     calls.add(BidiFunctionCall(id, name, args))
                 }

@@ -378,7 +378,9 @@ object OpenRouterFreePicker {
             val choice = root.optJSONArray("choices")?.optJSONObject(0) ?: return false
             choice.optString("finish_reason", "").takeIf { it.isNotEmpty() && it != "null" }?.let { finishReason = it }
             val delta = choice.optJSONObject("delta") ?: return false
-            delta.optString("content", "").takeIf { it.isNotEmpty() }?.let { content.append(it) }
+            if (!delta.isNull("content")) {
+                delta.optString("content", "").takeIf { it.isNotEmpty() }?.let { content.append(it) }
+            }
             delta.optJSONArray("tool_calls")?.let { array ->
                 for (i in 0 until array.length()) {
                     val part = array.optJSONObject(i) ?: continue
@@ -386,9 +388,15 @@ object OpenRouterFreePicker {
                     val call = calls.getOrPut(index) { MutableCall() }
                     part.optString("id", "").takeIf { it.isNotEmpty() }?.let { call.id = it }
                     val fn = part.optJSONObject("function")
-                    fn?.optString("name", "")?.takeIf { it.isNotEmpty() }?.let { call.name += it }
-                    fn?.optString("arguments", "")?.takeIf { it.isNotEmpty() }?.let { call.arguments.append(it) }
+                    if (!fn.isNull("name")) fn?.optString("name", "")?.takeIf { it.isNotEmpty() }?.let { call.name += it }
+                    if (!fn.isNull("arguments")) fn?.optString("arguments", "")?.takeIf { it.isNotEmpty() }?.let { call.arguments.append(it) }
                 }
+            }
+            // Legacy single function_call delta some :free providers still emit.
+            delta.optJSONObject("function_call")?.let { fn ->
+                val call = calls.getOrPut(0) { MutableCall() }
+                if (!fn.isNull("name")) fn.optString("name", "").takeIf { it.isNotEmpty() }?.let { call.name += it }
+                if (!fn.isNull("arguments")) fn.optString("arguments", "").takeIf { it.isNotEmpty() }?.let { call.arguments.append(it) }
             }
             return true
         }
@@ -408,30 +416,108 @@ object OpenRouterFreePicker {
         }
     }
 
+    /** Strips a surrounding ```json ... ``` / ``` ... ``` code fence when present. */
+    private fun unfence(text: String): String {
+        val trimmed = text.trim()
+        if (!trimmed.startsWith("```")) return trimmed
+        val firstNewline = trimmed.indexOf('\n')
+        val body = if (firstNewline >= 0) trimmed.substring(firstNewline + 1) else trimmed.removePrefix("```")
+        val withoutClose = if (body.trimEnd().endsWith("```")) body.trimEnd().removeSuffix("```") else body
+        return withoutClose.trim()
+    }
+
+    private val toolCallTag = Regex("<tool_call>([\\s\\S]*?)</tool_call>", RegexOption.IGNORE_CASE)
+
+    private fun parseCallObject(obj: JSONObject, fallbackId: String): ToolCall? {
+        // { "tool": "name", "arguments": {...} } | { "name": "name", "arguments": ... } |
+        // { "function": { "name": "name", "arguments": "..." } }
+        val fn = obj.optJSONObject("function")
+        val name = (obj.optString("tool", "").ifBlank { obj.optString("name", "") }
+            .ifBlank { fn?.optString("name", "").orEmpty() }).trim()
+        if (name.isEmpty()) return null
+        val rawArgs = when {
+            !obj.isNull("arguments") -> obj.opt("arguments")
+            !obj.isNull("args") -> obj.opt("args")
+            !obj.isNull("parameters") -> obj.opt("parameters")
+            else -> fn?.opt("arguments") ?: fn?.opt("args")
+        }
+        val args: JSONObject = when (rawArgs) {
+            is JSONObject -> rawArgs
+            is String -> parseToolCallArguments(rawArgs)
+            else -> JSONObject()
+        }
+        val raw = when (rawArgs) {
+            is String -> rawArgs
+            is JSONObject -> rawArgs.toString()
+            else -> args.toString()
+        }
+        val id = obj.optString("id", "").trim().ifBlank { fallbackId }
+        return ToolCall(id, name, args, raw)
+    }
+
+    /** Extracts every tool call from a JSON object / array / tool_calls envelope, or null when there is none. */
+    private fun parseCallJson(text: String): AssistantTurn? {
+        val startObj = text.indexOf('{')
+        val startArr = text.indexOf('[')
+        val start = when {
+            startObj < 0 -> startArr
+            startArr < 0 -> startObj
+            else -> minOf(startObj, startArr)
+        }
+        if (start < 0) return null
+        val endObj = text.lastIndexOf('}')
+        val endArr = text.lastIndexOf(']')
+        val end = maxOf(endObj, endArr)
+        if (end <= start) return null
+        val slice = text.substring(start, end + 1).trim()
+        val calls = ArrayList<ToolCall>()
+        var speak = ""
+        if (slice.startsWith("[")) {
+            val array = runCatching { JSONArray(slice) }.getOrNull() ?: return null
+            for (i in 0 until array.length()) {
+                array.optJSONObject(i)?.let { parseCallObject(it, "call_text_${i + 1}") }?.let(calls::add)
+            }
+        } else {
+            val obj = runCatching { JSONObject(slice) }.getOrNull() ?: return null
+            obj.optJSONArray("tool_calls")?.let { array ->
+                for (i in 0 until array.length()) {
+                    array.optJSONObject(i)?.let { parseCallObject(it, "call_text_${i + 1}") }?.let(calls::add)
+                }
+            }
+            if (calls.isEmpty()) parseCallObject(obj, "call_text_1")?.let(calls::add)
+            if (calls.isEmpty()) speak = obj.optString("speak", obj.optString("say", "")).trim()
+        }
+        return when {
+            calls.isNotEmpty() -> AssistantTurn("", calls, "tool_calls")
+            speak.isNotEmpty() -> AssistantTurn(speak, emptyList(), "stop")
+            else -> null
+        }
+    }
+
     /**
-     * Strict compact-JSON fallback for :free models without native tool support.
-     * Accepts {"tool":"tap_element","arguments":{...}} or {"speak":"..."} (optionally inside code fences).
+     * Compact-JSON text tool fallback for :free models that put a tool call inside `content` text
+     * (fenced ```json, <tool_call>...</tool_call> tags, or a bare JSON object/array) instead of populating
+     * `delta.tool_calls`. Also understands {"speak":"..."} and plain prose. Always safe to call when
+     * native toolCalls is empty.
      */
     fun parseTextOnlyTurn(content: String): AssistantTurn {
-        val text = content.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
-        if (start >= 0 && end > start) {
-            val obj = runCatching { JSONObject(text.substring(start, end + 1)) }.getOrNull()
-            if (obj != null) {
-                val tool = obj.optString("tool", obj.optString("name", "")).trim()
-                if (tool.isNotEmpty()) {
-                    val args = obj.optJSONObject("arguments") ?: obj.optJSONObject("args") ?: JSONObject()
-                    return AssistantTurn(
-                        content = "",
-                        toolCalls = listOf(ToolCall("call_text_1", tool, args, args.toString())),
-                        finishReason = "tool_calls",
-                    )
-                }
-                val speak = obj.optString("speak", obj.optString("say", "")).trim()
-                if (speak.isNotEmpty()) return AssistantTurn(speak, emptyList(), "stop")
+        val raw = content.trim()
+        val tagged = toolCallTag.findAll(raw).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+        if (tagged.isNotEmpty()) {
+            val calls = ArrayList<ToolCall>()
+            for ((i, block) in tagged.withIndex()) {
+                val inner = unfence(block)
+                val obj = runCatching { JSONObject(inner) }.getOrNull()
+                    ?: runCatching { JSONObject(inner.substring(inner.indexOf('{'), inner.lastIndexOf('}') + 1)) }.getOrNull()
+                    ?: continue
+                parseCallObject(obj, "call_text_${i + 1}")?.let(calls::add)
+            }
+            if (calls.isNotEmpty()) {
+                return AssistantTurn(raw.replace(toolCallTag, "").trim(), calls, "tool_calls")
             }
         }
+        val text = unfence(raw)
+        parseCallJson(text)?.let { return it }
         return AssistantTurn(text, emptyList(), "stop")
     }
 

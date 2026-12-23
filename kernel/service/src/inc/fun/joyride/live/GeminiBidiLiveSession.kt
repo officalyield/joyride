@@ -10,6 +10,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import inc.`fun`.joyride.skydive.SessionMicrophone
 import kotlinx.coroutines.CompletableDeferred
@@ -56,6 +57,8 @@ internal class GeminiBidiLiveSession(
     private val apiKey: String,
     private val listener: GeminiLiveSession.Listener,
     private val toolRunner: (ToolCallRequest) -> JSONObject,
+    /** Fresh compact AX snapshot streamed to the model on speech onset and used by the stall nudge. */
+    private val snapshotProvider: (() -> AxSnapshot?)? = null,
 ) : LiveEngine {
 
     companion object {
@@ -67,6 +70,8 @@ internal class GeminiBidiLiveSession(
         private const val MAX_VIDEO_BYTES = 512 * 1024
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val INPUT_END_DELAY_MS = 1_200L
+        private const val STALL_CHECK_DELAY_MS = 500L
+        private const val SCREEN_CONTEXT_INTERVAL_MS = 1_200L
 
         /** Shared HTTP/2 pooled client: TLS handshake is reused across sessions. */
         private val http: OkHttpClient by lazy {
@@ -115,6 +120,13 @@ internal class GeminiBidiLiveSession(
     private val audioLock = Object()
 
     private val outputTranscript = StringBuilder()
+
+    // Per-turn stall watchdog state.
+    private val turnTools = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var turnSeq: Int = 0
+    @Volatile private var turnNudged: Boolean = false
+    @Volatile private var lastTurnEndAt: Long = 0L
+    @Volatile private var lastScreenContextAt: Long = 0L
 
     private val inputEnd = Runnable { if (!closed) listener.onUserSpeechEnd() }
 
@@ -238,6 +250,7 @@ internal class GeminiBidiLiveSession(
                 GeminiLiveProtocol.BidiEvent.SetupComplete -> onSetupComplete()
                 is GeminiLiveProtocol.BidiEvent.AudioOutput -> enqueueAudio(event.pcm)
                 is GeminiLiveProtocol.BidiEvent.InputTranscription -> {
+                    onUserInput()
                     listener.onUserSpeechActivity()
                     main.removeCallbacks(inputEnd)
                     main.postDelayed(inputEnd, INPUT_END_DELAY_MS)
@@ -260,9 +273,11 @@ internal class GeminiBidiLiveSession(
                 GeminiLiveProtocol.BidiEvent.TurnComplete -> {
                     val text = synchronized(lock) { outputTranscript.toString().trim().also { outputTranscript.clear() } }
                     if (text.isNotEmpty()) listener.onTranscript("model", text, true)
+                    lastTurnEndAt = SystemClock.uptimeMillis()
                     main.removeCallbacks(inputEnd)
                     listener.onUserSpeechEnd()
                     listener.onTurnIdle()
+                    if (text.isNotEmpty()) scheduleStallCheck(text)
                 }
                 is GeminiLiveProtocol.BidiEvent.ToolCall -> runToolCalls(event.calls)
                 is GeminiLiveProtocol.BidiEvent.ToolCallCancellation -> Unit
@@ -335,6 +350,7 @@ internal class GeminiBidiLiveSession(
     // ---- Tools --------------------------------------------------------------------------
 
     private fun runToolCalls(calls: List<GeminiLiveProtocol.BidiFunctionCall>) {
+        turnTools.addAndGet(calls.size)
         for (call in calls) listener.onFunctionCallQueued()
         tools.execute {
             val responses = ArrayList<GeminiLiveProtocol.BidiFunctionResponse>()
@@ -350,11 +366,56 @@ internal class GeminiBidiLiveSession(
                     responses.add(GeminiLiveProtocol.BidiFunctionResponse(call.id, call.name, result))
                 }
                 if (!closed && responses.isNotEmpty()) {
-                    sendRealtime { GeminiLiveProtocol.buildBidiToolResponses(responses) }
+                    val sent = sendRealtime { GeminiLiveProtocol.buildBidiToolResponses(responses) }
+                    if (!sent) {
+                        Log.w(TAG, "Bidi toolResponse NOT sent for ${responses.map { it.name }}")
+                        main.post { if (!closed) listener.onStatus("도구 결과를 서버로 보내지 못했습니다 — 연결 상태를 확인하세요") }
+                    }
                 }
             } finally {
                 if (!closed) for (i in calls.indices) listener.onFunctionCallCompleted()
             }
+        }
+    }
+
+    // ---- Screen context + stall watchdog (shared StallGuard) ------------------------------
+
+    /**
+     * The Bidi engine previously never sent the compact AX tree to the model (only a JPEG on speech
+     * onset). Stream it as realtimeInput.text on the user's utterance so the model can call
+     * tap_element(#id) instead of guessing or stalling.
+     */
+    private fun onUserInput() {
+        val now = SystemClock.uptimeMillis()
+        // A transcription chunk after the previous turn completed starts a new user turn.
+        if (now - lastTurnEndAt > 120L) {
+            turnSeq += 1
+            turnTools.set(0)
+            turnNudged = false
+        }
+        if (now - lastScreenContextAt >= SCREEN_CONTEXT_INTERVAL_MS) {
+            lastScreenContextAt = now
+            val ax = runCatching { snapshotProvider?.invoke()?.text }.getOrNull()
+            if (!ax.isNullOrBlank()) {
+                sendRealtime {
+                    GeminiLiveProtocol.buildBidiRealtimeText("[현재 화면 UI 트리 — 이 #id로 tap_element 하세요]\n" + ax)
+                }
+            }
+        }
+    }
+
+    private fun scheduleStallCheck(text: String) {
+        val seq = turnSeq
+        scope.launch {
+            delay(STALL_CHECK_DELAY_MS)
+            if (closed || seq != turnSeq) return@launch
+            if (!StallGuard.shouldNudge(text, turnTools.get(), turnNudged)) return@launch
+            turnNudged = true
+            main.post { if (!closed) listener.onToolCallBadge(StallGuard.noToolBadge(text)) }
+            val ax = runCatching { snapshotProvider?.invoke()?.text }.getOrNull()
+            val sent = sendRealtime { GeminiLiveProtocol.buildBidiClientContentText(StallGuard.nudgeWithScreen(ax)) }
+            Log.i(TAG, "Bidi stall nudge sent=$sent (tools=${turnTools.get()}, ax=${ax?.length ?: 0})")
+            if (sent) listener.onUserSpeechActivity()
         }
     }
 

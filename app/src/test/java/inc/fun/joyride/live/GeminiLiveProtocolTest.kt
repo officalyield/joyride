@@ -186,6 +186,38 @@ class GeminiLiveProtocolTest {
         assertEquals("tr_1", (batch[6] as GeminiLiveProtocol.ServerEvent.TranscriptStop).transcriptId)
     }
 
+    @Test fun parsesFlexibleFunctionCallShapes() {
+        // `id` instead of `call_id` + `args` instead of `arguments` (object)
+        val byId = GeminiLiveProtocol.parseServerEvents(
+            """{"event_type":"function_call","id":"call_42","name":"open_app","args":{"package_or_name":"youtube"}}""",
+        ).single() as GeminiLiveProtocol.ServerEvent.FunctionCall
+        assertEquals("call_42", byId.callId)
+        assertEquals("open_app", byId.name)
+        assertEquals("youtube", byId.arguments.getString("package_or_name"))
+
+        // `arguments` as a JSON-encoded string
+        val stringArgs = GeminiLiveProtocol.parseServerEvents(
+            """{"event_type":"function_call","call_id":"c2","name":"tap_element","arguments":"{\"id\":5}"}""",
+        ).single() as GeminiLiveProtocol.ServerEvent.FunctionCall
+        assertEquals(5, stringArgs.arguments.getInt("id"))
+
+        // nested function_call object
+        val nested = GeminiLiveProtocol.parseServerEvents(
+            """{"event_type":"function_call","function_call":{"id":"c3","name":"scroll","args":{"direction":"down"}}}""",
+        ).single() as GeminiLiveProtocol.ServerEvent.FunctionCall
+        assertEquals("c3", nested.callId)
+        assertEquals("scroll", nested.name)
+        assertEquals("down", nested.arguments.getString("direction"))
+
+        // `type` alias and raw JSON array root
+        val array = GeminiLiveProtocol.parseServerEvents(
+            """[{"type":"function_call","name":"press_global","args":{"action":"back"}}]""",
+        ).single() as GeminiLiveProtocol.ServerEvent.FunctionCall
+        assertEquals("press_global", array.name)
+        assertEquals("back", array.arguments.getString("action"))
+        assertTrue("a missing call_id must still execute the tool", array.callId.isNotBlank())
+    }
+
     @Test fun parsesTerminalAndErrorEvents() {
         val done = GeminiLiveProtocol.parseServerEvents("""{"event_type":"interaction.completed","interaction_id":"i1"}""")
         assertEquals(GeminiLiveProtocol.ServerEvent.Completed, done.single())
@@ -282,5 +314,17 @@ class GeminiLiveProtocolTest {
         val duplex = GeminiLiveSystemPrompt.forModel("gemini-live-duplex-1", "한국어로 답해")
         assertTrue(duplex.contains("FULL-DUPLEX MODE"))
         assertTrue(duplex.contains("한국어로 답해"))
+    }
+
+    @Test fun systemPromptIsActionFirstAndBansSpeechOnlyStalls() {
+        val prompt = GeminiLiveSystemPrompt.DEFAULT
+        assertTrue(prompt.contains("ACTION FIRST"))
+        assertTrue("must ban speech-only promise", prompt.contains("NEVER end a turn with only a promise"))
+        assertTrue("must name the exact user-reported stall phrase", prompt.contains("지금 바로 할게요"))
+        assertTrue(prompt.contains("조금만 기다려 주세요"))
+        assertTrue(prompt.contains("same turn"))
+        assertTrue("must give a concrete Korean example", prompt.contains("open_app(package_or_name=\"youtube\")"))
+        assertTrue(prompt.contains("refresh_screen"))
+        assertTrue("must not model speech-only '설정 열게요'", !prompt.contains("like \"설정 열게요\""))
     }
 }

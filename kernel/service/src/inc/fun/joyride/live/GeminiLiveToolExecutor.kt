@@ -101,6 +101,20 @@ internal class GeminiLiveToolExecutor(
     }
 
     fun execute(call: ToolCallRequest): JSONObject {
+        // Visibly show on the overlay that a tool actually fired (▶ open_app("youtube") …),
+        // so the user can tell a real tool call from a speech-only stall.
+        callbacks.onStatus(StallGuard.toolBadge(call.name, call.args))
+        val result = executeInternal(call)
+        if (result.optBoolean("ok", false)) {
+            val summary = result.optString("result", "").replace(Regex("\\s+"), " ").trim()
+            callbacks.onStatus("✓ " + (if (summary.isEmpty()) call.name else summary).let { if (it.length > 48) it.take(47) + "…" else it })
+        } else {
+            callbacks.onStatus(StallGuard.errorBadge(result.optString("message", result.optString("error", ""))))
+        }
+        return result
+    }
+
+    private fun executeInternal(call: ToolCallRequest): JSONObject {
         if (closed) return error("closed", "세션이 종료되었습니다")
         require(Looper.myLooper() != Looper.getMainLooper()) { "Tools run on the session worker thread" }
         val before = snapshot()
@@ -157,7 +171,8 @@ internal class GeminiLiveToolExecutor(
         val id = GeminiLiveTools.intArg(args, "id", -1, -1, Int.MAX_VALUE)
         if (id < 0) return error("invalid_args", "id 값이 필요합니다")
         val before = snapshot()
-        val node = before?.node(id)
+            ?: return error("no_window", "지금 제어할 수 있는 앱 창이 없습니다(잠금 화면이거나 접근성 서비스 연결 안 됨). refresh_screen으로 다시 확인하세요.")
+        val node = before.node(id)
             ?: return error("not_found", "최신 UI 트리에서 #$id 요소를 찾을 수 없습니다. refresh_screen으로 새 트리를 받으세요.")
         val w = screen.width().coerceAtLeast(1)
         val h = screen.height().coerceAtLeast(1)
@@ -297,9 +312,11 @@ internal class GeminiLiveToolExecutor(
     }
 
     private fun openApp(args: JSONObject): JSONObject {
-        val query = args.optString("package_or_name", "").trim()
-        if (query.isEmpty()) return error("invalid_args", "package_or_name이 필요합니다")
-        val resolved = resolveApp(query) ?: return error("not_found", "'$query' 앱을 찾을 수 없습니다. 패키지 이름이나 설치된 앱 이름을 확인하세요.")
+        val raw = args.optString("package_or_name", "").trim()
+        if (raw.isEmpty()) return error("invalid_args", "package_or_name이 필요합니다")
+        val query = normalizeAppQuery(raw)
+        val resolved = resolveApp(query) ?: resolveApp(raw)
+            ?: return error("not_found", "'$raw' 앱을 찾을 수 없습니다. 패키지 이름이나 설치된 앱 이름을 확인하세요.")
         val (pkg, label) = resolved
         val pm = ax.packageManager
         val intent = pm.getLaunchIntentForPackage(pkg)
@@ -318,6 +335,27 @@ internal class GeminiLiveToolExecutor(
         return respond("Opened app \"$label\" ($pkg)", before, waited, extra = JSONObject().put("waited_ms", waited))
     }
 
+    /** Maps common spoken/English app names to package names before the label search. */
+    private fun normalizeAppQuery(raw: String): String {
+        val key = raw.lowercase(Locale.ROOT).replace(" ", "")
+        return when (key) {
+            "youtube", "유튜브", "유튜브앱" -> "com.google.android.youtube"
+            "chrome", "크롬" -> "com.android.chrome"
+            "kakaotalk", "카카오톡", "카톡", "카카오" -> "com.kakao.talk"
+            "settings", "설정", "세팅" -> "com.android.settings"
+            "phone", "전화", "전화앱", "다이얼" -> "com.google.android.dialer"
+            "messages", "문자", "메시지", "sms" -> "com.google.android.apps.messaging"
+            "camera", "카메라" -> "com.google.android.GoogleCamera"
+            "photos", "갤러리", "포토", "사진" -> "com.google.android.apps.photos"
+            "playstore", "플레이스토어", "플레이스토어앱", "구글플레이" -> "com.android.vending"
+            "maps", "지도", "구글지도", "맵" -> "com.google.android.apps.maps"
+            "gmail", "지메일", "메일" -> "com.google.android.gm"
+            "naver", "네이버" -> "com.nhn.android.search"
+            "instagram", "인스타", "인스타그램" -> "com.instagram.android"
+            else -> raw
+        }
+    }
+
     private fun resolveApp(query: String): Pair<String, String>? {
         val pm = ax.packageManager
         val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -329,6 +367,10 @@ internal class GeminiLiveToolExecutor(
         }
         val q = query.lowercase(Locale.ROOT)
         entries.firstOrNull { it.pkg == query }?.let { return it.pkg to it.label.ifBlank { it.pkg } }
+        if (pm.getLaunchIntentForPackage(query) != null) {
+            val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(query, 0)).toString() }.getOrNull().orEmpty()
+            return query to label.ifBlank { query }
+        }
         entries.firstOrNull { it.label.equals(query, ignoreCase = true) }?.let { return it.pkg to it.label }
         entries.firstOrNull { it.label.lowercase(Locale.ROOT).startsWith(q) }?.let { return it.pkg to it.label }
         entries.firstOrNull { it.label.lowercase(Locale.ROOT).contains(q) }?.let { return it.pkg to it.label }

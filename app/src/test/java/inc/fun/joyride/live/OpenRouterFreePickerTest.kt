@@ -230,6 +230,54 @@ class OpenRouterFreePickerTest {
         assertEquals(0, OpenRouterFreePicker.parseToolCallArguments("not json").length())
     }
 
+    @Test fun textOnlyToolFallbackHandlesFencedNameAndToolCallTags() {
+        // bare {"name":..., "arguments": <JSON string>} inside content
+        val named = OpenRouterFreePicker.parseTextOnlyTurn(
+            "{\"name\":\"tap_element\",\"arguments\":\"{\\\"id\\\":3}\"}",
+        )
+        assertEquals("tap_element", named.toolCalls.single().name)
+        assertEquals(3, named.toolCalls.single().arguments.getInt("id"))
+        assertEquals("", named.content)
+
+        // <tool_call>...</tool_call> tag (Qwen-style) with args
+        val tagged = OpenRouterFreePicker.parseTextOnlyTurn(
+            "<tool_call>{\"tool\":\"open_app\",\"arguments\":{\"package_or_name\":\"youtube\"}}</tool_call>",
+        )
+        assertEquals("open_app", tagged.toolCalls.single().name)
+        assertEquals("youtube", tagged.toolCalls.single().arguments.getString("package_or_name"))
+
+        // multiple <tool_call> blocks
+        val multi = OpenRouterFreePicker.parseTextOnlyTurn(
+            "<tool_call>{\"name\":\"press_global\",\"arguments\":{\"action\":\"home\"}}</tool_call>\n" +
+                "<tool_call>{\"name\":\"wait_ms\",\"arguments\":{\"ms\":200}}</tool_call>",
+        )
+        assertEquals(listOf("press_global", "wait_ms"), multi.toolCalls.map { it.name })
+
+        // prose that merely mentions a stall phrase stays text (watchdog handles it)
+        val prose = OpenRouterFreePicker.parseTextOnlyTurn("지금 바로 할게요")
+        assertTrue(prose.toolCalls.isEmpty())
+        assertEquals("지금 바로 할게요", prose.content)
+
+        // fenced JSON with a surrounding sentence still yields the tool call
+        val sentence = OpenRouterFreePicker.parseTextOnlyTurn(
+            "열게요\n```json\n{\"tool\":\"open_app\",\"arguments\":{\"package_or_name\":\"설정\"}}\n```",
+        )
+        assertEquals("open_app", sentence.toolCalls.single().name)
+        assertEquals("설정", sentence.toolCalls.single().arguments.getString("package_or_name"))
+    }
+
+    @Test fun streamingAccumulatorIgnoresNullContentAndReadsLegacyFunctionCall() {
+        val acc = OpenRouterFreePicker.StreamAccumulator()
+        acc.feedData("""{"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"c1","function":{"name":"refresh_screen","arguments":"{}"}}]}}]}""")
+        val turn = acc.result()
+        assertEquals("", turn.content)
+        assertEquals("refresh_screen", turn.toolCalls.single().name)
+
+        val legacy = OpenRouterFreePicker.StreamAccumulator()
+        legacy.feedData("""{"choices":[{"delta":{"function_call":{"name":"open_app","arguments":"{\"package_or_name\":\"youtube\"}"}}}]}""")
+        assertEquals("open_app", legacy.result().toolCalls.single().name)
+    }
+
     @Test fun toolsAndChatRequestBodyAreOpenAiCompatible() {
         val tools = OpenRouterFreePicker.toolsToOpenAi(GeminiLiveTools.declarations())
         assertEquals(13, tools.length())
