@@ -5,33 +5,32 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
-import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import inc.`fun`.joyride.R
-import kotlin.math.PI
 import kotlin.math.hypot
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /** The cursor tip, pulse and injected touch all share the same screen coordinate.
  * Only the images move. Gesture delivery never waits for an animation. Main thread only. */
 internal class SkydivePointer(context: Context) : FrameLayout(context) {
     private val d = resources.displayMetrics.density
-    // Decelerating cubic-out glide: snappy start, soft landing.
-    private val glideEase = PathInterpolator(.22f, 0f, .12f, 1f)
+    private val main = Handler(Looper.getMainLooper())
     private val ink = 0xff161522.toInt()
     // A visual position only. Input authorization and gesture coordinates belong to the current window.
-    private var destination: PointF? = null
     private var available = false
     private var greeting: SkydiveAnnouncement? = null
     private var greetingPending = false
     private var connecting = false
+    private var shown = false
 
     // Live visual position of the cursor tip (local px) + the running glide. Never teleport: a new
     // target starts from wherever the tip currently is on screen, mid-flight included.
@@ -39,10 +38,17 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
     private var currentY = Float.NaN
     private var glide: ValueAnimator? = null
     private var glideSide = 1f
+    private val path = CursorPath()
+    private val tremor = CursorTremor()
+    private var unitX = 0f
+    private var unitY = 0f
+    private var pendingPress: Runnable? = null
+    private var pressSeq = 0
 
     // The rounded tip of the rendered cursor is at (4, 4) inside its 44 dp box.
     private val cursor = ImageView(context).apply {
         setImageResource(R.drawable.cursor)
+        alpha = 0f
         setLayerType(LAYER_TYPE_SOFTWARE, Paint().apply {
             setShadowLayer(2.5f*d, 0f, 1f*d, 0xbd10142c.toInt())
         })
@@ -74,7 +80,8 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         addView(cursor, (44*d).toInt(), (44*d).toInt())
         cursor.pivotX = 4 * d
         cursor.pivotY = 4 * d
-        targetChanged(false)
+        pulse.alpha = 0f
+        stopIdle()
     }
 
     private fun prepareBubble() {
@@ -124,10 +131,15 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         } else {
             greeting?.dismiss()
             cancelGlide()
-            cursor.animate().cancel()
-            cursor.alpha = 0f
-            currentX = Float.NaN
-            currentY = Float.NaN
+            cancelPendingPress()
+            if (shown) {
+                shown = false
+                // Linger, then fade out gently instead of vanishing mid-tap. The last position is
+                // kept so the next appearance continues from where Joy was, never a teleport.
+                cursor.animate().cancel()
+                cursor.animate().alpha(0f).setDuration(CursorMotion.FADE_OUT_MS)
+                    .setInterpolator(DecelerateInterpolator()).start()
+            }
             stopIdle()
         }
     }
@@ -140,6 +152,7 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
 
     override fun onDetachedFromWindow() {
         cancelGlide()
+        cancelPendingPress()
         stopIdle()
         super.onDetachedFromWindow()
     }
@@ -148,11 +161,12 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (oldw > 0 && oldh > 0) {
             cancelGlide()
+            cancelPendingPress()
             cursor.animate().cancel()
             cursor.alpha = 0f
+            shown = false
             currentX = Float.NaN
             currentY = Float.NaN
-            destination = null
             if (connecting) greetingPending = true else dismissGreeting()
         }
         showIfReady()
@@ -168,19 +182,37 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         }
     }
 
+    /** Park Joy just left of center, with the eyes one-third down the screen. */
+    private fun parkAtRest() {
+        currentX = width * .38f - cursor.measuredWidth / 2f + cursor.pivotX
+        currentY = height / 3f - 17*d + cursor.pivotY
+        applyPosition(currentX, currentY)
+    }
+
+    /** Bring Joy on screen with a gentle fade where it rests (or last lingered) — never a jump from (0,0). */
+    private fun revealCursor() {
+        if (shown) return
+        shown = true
+        if (currentX.isNaN() || currentY.isNaN()) parkAtRest()
+        applyPosition(currentX, currentY)
+        val returning = cursor.alpha > 0.01f
+        cursor.animate().cancel()
+        if (!returning) {
+            cursor.alpha = 0f
+            cursor.scaleX = flipX(currentX)
+            cursor.scaleY = flipY(currentY)
+        }
+        cursor.animate().alpha(1f).setDuration(if (returning) 140L else CursorMotion.FADE_IN_MS)
+            .setInterpolator(DecelerateInterpolator()).start()
+        if (!rocking.isStarted && ValueAnimator.areAnimatorsEnabled()) rocking.start()
+    }
+
     private fun showIfReady() {
         if ((!available && !connecting) || width == 0 || height == 0) return
         // Show connection status before Home is ready without enabling input.
-        if (cursor.alpha == 0f) {
-            val last = destination
-            // Park Joy just left of center, with the eyes one-third down the screen.
-            val startX = width * .38f - cursor.measuredWidth / 2f + cursor.pivotX
-            val startY = height / 3f - 17*d + cursor.pivotY
-            glideTo(last?.x ?: startX, last?.y ?: startY, travelMs = 0)
-        }
+        if (available || connecting) revealCursor()
         val bubble = greeting ?: return
         if (!isAttachedToWindow) return
-        if (!rocking.isStarted && ValueAnimator.areAnimatorsEnabled()) rocking.start()
         if (!greetingPending) return
         // onSizeChanged runs after measuring the children. Change the text outside that layout.
         if (isInLayout) {
@@ -193,37 +225,69 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
         greetingPending = !bubble.show(context.getString(text), persistent = connecting)
     }
 
-    /** Move the cursor tip to (x, y) with a smooth eased glide and an optional press ripple. */
-    fun point(x: Float, y: Float, press: Boolean = false, travelMs: Long = 100) {
-        if (!available) return
+    /**
+     * Glide Joy from its current tip position to (x, y) along a soft curved path and return how long
+     * the glide takes, including the short hover settle before a press. A press ripples at the target
+     * when Joy arrives. Main thread only.
+     */
+    fun point(x: Float, y: Float, press: Boolean = false, travelMs: Long = 0L): Long {
+        if (!available || width == 0 || height == 0) return 0L
         dismissGreeting()
-        if (press) pressPulse(x, y)
-        glideTo(x, y, travelMs, press)
+        cancelPendingPress()
+        revealCursor()
+        val dist = hypot(x - currentX, y - currentY)
+        val duration = if (travelMs > 0L) {
+            travelMs.coerceIn(CursorMotion.MIN_GLIDE_MS, CursorMotion.MAX_TRAVEL_MS)
+        } else {
+            CursorMotion.glideMs(dist, hypot(width.toFloat(), height.toFloat()))
+        }
+        val total = duration + if (press) CursorMotion.HOVER_MS else 0L
+        if (press) {
+            val run = Runnable { pressAt(x, y) }
+            pendingPress = run
+            main.postDelayed(run, total)
+        }
+        glideTo(x, y, duration)
+        return total
     }
 
-    /** Immediate tap/swipe ring feedback at (x, y) — pulse ring + squash-pop, no position change. */
+    /** Immediate tap/swipe ring feedback at (x, y) without changing the cursor target. */
     fun pulseAt(x: Float, y: Float) {
         if (!available || width == 0 || height == 0) return
-        pressPulse(x, y)
+        pressAt(x, y)
+    }
+
+    private fun cancelPendingPress() {
+        pendingPress?.let(main::removeCallbacks)
+        pendingPress = null
+        pressSeq++
     }
 
     private fun flipX(x: Float) = if (x + 41*d > width) -1f else 1f
     private fun flipY(y: Float) = if (y + 41*d > height) -1f else 1f
 
-    private fun pressPulse(x: Float, y: Float) {
+    /** Natural click: a small dip of Joy's tip with a soft expanding ripple, then a spring back. */
+    private fun pressAt(x: Float, y: Float) {
+        pendingPress = null
         pulse.animate().cancel()
-        pulse.translationX = x - 31*d
-        pulse.translationY = y - 31*d
+        pulse.translationX = x - pulse.width / 2f
+        pulse.translationY = y - pulse.height / 2f
         pulse.alpha = 1f
-        pulse.scaleX = .25f
-        pulse.scaleY = .25f
-        pulse.animate().scaleX(1f).scaleY(1f).alpha(0f).setDuration(310).start()
+        pulse.scaleX = .3f
+        pulse.scaleY = .3f
+        pulse.animate().scaleX(1f).scaleY(1f).alpha(0f).setDuration(360)
+            .setInterpolator(DecelerateInterpolator(1.8f)).start()
         val sx = flipX(x)
         val sy = flipY(y)
-        cursor.scaleX = sx * .82f
-        cursor.scaleY = sy * .74f
-        cursor.animate().scaleX(sx).scaleY(sy).setDuration(PRESS_MS)
-            .setInterpolator(OvershootInterpolator(2f)).start()
+        val seq = ++pressSeq
+        cursor.animate().cancel()
+        cursor.animate().scaleX(sx * .88f).scaleY(sy * .88f).setDuration(CursorMotion.PRESS_DIP_MS)
+            .setInterpolator(DecelerateInterpolator()).start()
+        main.postDelayed({
+            if (seq != pressSeq) return@postDelayed
+            cursor.animate().scaleX(sx).scaleY(sy).setDuration(CursorMotion.PRESS_SPRING_MS)
+                .setInterpolator(OvershootInterpolator(1.6f)).start()
+        }, CursorMotion.PRESS_DIP_MS)
     }
 
     private fun applyPosition(x: Float, y: Float) {
@@ -234,58 +298,60 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
     }
 
     private fun cancelGlide() {
-        glide?.cancel()
+        val running = glide
         glide = null
+        running?.cancel()
     }
 
     /**
-     * Glide from the CURRENT visual position (even mid-animation) to (x, y) along a subtle curved
-     * path, ~170–360 ms scaled by distance. Never snaps and never jumps back to an old position.
+     * Glide from the CURRENT rendered position to (x, y) along a gentle quadratic arc with a human
+     * ease-in-out curve. Never snaps and never jumps back to an old position.
      */
-    private fun glideTo(x: Float, y: Float, travelMs: Long, press: Boolean = false) {
+    private fun glideTo(x: Float, y: Float, duration: Long) {
         if (width == 0 || height == 0) return
-        destination = PointF(x, y)
-        val sx = flipX(x)
-        val sy = flipY(y)
-        // First appearance (connecting / after rotation): place once, then every move is animated.
-        if (cursor.alpha == 0f || currentX.isNaN() || currentY.isNaN()) {
-            cursor.alpha = 1f
-            cursor.scaleX = sx
-            cursor.scaleY = sy
-            applyPosition(x, y)
-            return
-        }
         cancelGlide()
+        if (currentX.isNaN() || currentY.isNaN()) parkAtRest()
         val startX = currentX
         val startY = currentY
+        val sx = flipX(x)
+        val sy = flipY(y)
         val dist = hypot(x - startX, y - startY)
-        if (dist < 0.5f) {
-            applyPosition(x, y)
-            return
-        }
-        if (!press) {
-            // Keep the arrow pointing inward near edges, without disturbing a press squash animation.
+        if (dist < 0.5f || duration <= 0L) {
             cursor.animate().cancel()
             cursor.scaleX = sx
             cursor.scaleY = sy
+            applyPosition(x, y)
+            return
         }
-        val duration = (150f + dist * 0.22f + travelMs * 0.35f).toLong().coerceIn(170L, 360L)
-        // Subtle arc: a small perpendicular bulge that alternates sides so repeated moves feel alive.
+        // Restarting mid-flight keeps the arc gentle: alternate sides so repeated moves feel alive.
         glideSide = -glideSide
-        val nx = -(y - startY) / dist
-        val ny = (x - startX) / dist
-        val bulge = min(34f * d, dist * 0.12f) * glideSide
+        path.set(startX, startY, x, y, CursorMotion.arc(dist, 44f * d), glideSide)
+        unitX = (x - startX) / dist
+        unitY = (y - startY) / dist
+        tremor.configure(CursorMotion.seed(startX, startY, x, y, duration), duration, dist, d)
+        cursor.animate().cancel()
+        cursor.scaleX = sx
+        cursor.scaleY = sy
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = glideEase
+            interpolator = LinearInterpolator()
             addUpdateListener { anim ->
-                val t = anim.animatedValue as Float
-                val arc = sin(t * PI).toFloat() * bulge
-                applyPosition(startX + (x - startX) * t + nx * arc, startY + (y - startY) * t + ny * arc)
+                val eased = CursorMotion.ease(anim.animatedFraction)
+                // Curved Bezier path + imperceptible band-limited hand tremor (zero at both ends).
+                val n = tremor.normal(eased)
+                val t = tremor.tangent(eased)
+                applyPosition(
+                    path.x(eased) + (-unitY) * n + unitX * t,
+                    path.y(eased) + unitX * n + unitY * t,
+                )
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (glide === animation) glide = null
+                    // A cancelled glide leaves Joy exactly where it was drawn mid-flight.
+                    if (glide === animation) {
+                        glide = null
+                        applyPosition(x, y)
+                    }
                 }
             })
             start()
@@ -296,6 +362,5 @@ internal class SkydivePointer(context: Context) : FrameLayout(context) {
 
     private companion object {
         const val GREETING_MS = 3_000L
-        const val PRESS_MS = 190L
     }
 }

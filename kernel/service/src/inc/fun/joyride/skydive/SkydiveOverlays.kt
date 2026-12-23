@@ -14,6 +14,7 @@ import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /** The cursor, ink, AX map and messages never intercept user touches. The safety card is the one touchable overlay. */
@@ -27,8 +28,9 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         setFitInsetsTypes(0)
         layoutInDisplayCutoutMode = LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
-    private val topInset = wm.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+    private fun insetsTop(): Int = wm.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
         WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+    private var topInset = insetsTop()
     private val banner = SkydiveAnnouncement(ax, announcementMs)
     private val ink = SkydiveInk(ax)
     private val pointer = SkydivePointer(ax)
@@ -53,13 +55,25 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         visibility = View.GONE
     }
 
+    /** Dedicated top-most, non-touchable window: nothing else this service draws can cover the banner. */
+    private val bannerWindow = FrameLayout(ax).apply {
+        clipChildren = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            .apply { setMargins(dp(16), 0, dp(16), 0) })
+    }
+
+    private fun bannerParams() = layout(MATCH_PARENT, WRAP_CONTENT, FLAG_NOT_TOUCHABLE).apply {
+        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        y = topInset + dp(8)
+        title = "Joyride banner"
+    }
+
     private val layer = FrameLayout(ax).apply {
         clipChildren = false
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         addView(ink, MATCH_PARENT, MATCH_PARENT)
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
-        addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-            .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) })
         val width = ax.resources.displayMetrics.widthPixels - dp(16)
         addView(axMap, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
             setMargins(dp(8), 0, dp(8), dp(96))
@@ -69,6 +83,35 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     init {
         pointer.connecting()
         wm.addView(layer, layout(MATCH_PARENT, MATCH_PARENT, FLAG_NOT_TOUCHABLE or FLAG_KEEP_SCREEN_ON))
+        // Added AFTER the main overlay window so the banner always stacks above ink, cursor and AX map.
+        wm.addView(bannerWindow, bannerParams())
+    }
+
+    /** Re-reads the status bar / cutout inset so the banner stays pinned right below it after rotation. */
+    fun refreshInsets() = onMain {
+        val inset = insetsTop()
+        if (inset == topInset) return@onMain
+        topInset = inset
+        val root = bannerWindow
+        val params = root.layoutParams as? WindowManager.LayoutParams ?: return@onMain
+        params.y = topInset + dp(8)
+        if (root.parent != null) runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    /** Keep the banner window above every other window this service owns (e.g. the confirm card). */
+    private fun raiseBanner() {
+        if (bannerWindow.parent == null) return
+        val params = bannerWindow.layoutParams as? WindowManager.LayoutParams ?: return
+        // Re-adding detaches the view; keep its current text/visibility instead of dismissing it.
+        banner.keepOnDetach = true
+        try {
+            wm.removeViewImmediate(bannerWindow)
+            wm.addView(bannerWindow, params)
+        } catch (_: RuntimeException) {
+            if (bannerWindow.parent == null) runCatching { wm.addView(bannerWindow, params) }
+        } finally {
+            banner.keepOnDetach = false
+        }
     }
 
     private fun onMain(block: () -> Unit) {
@@ -124,8 +167,32 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     }
 
     /** Cursor glide + optional press ring. Safe from any thread (always applied on main). */
-    fun point(x: Float, y: Float, press: Boolean, travelMs: Long = 100) = onMain {
+    fun point(x: Float, y: Float, press: Boolean, travelMs: Long = 0L) = onMain {
         pointer.point(x, y, press, travelMs)
+    }
+
+    /**
+     * Glides the cursor to (x, y) and blocks the calling worker thread until it has arrived (plus the
+     * brief hover before a press), so a tap lands exactly when Joy visibly reaches the target.
+     */
+    fun pointAndWait(x: Float, y: Float, press: Boolean, travelMs: Long = 0L): Long {
+        if (Looper.myLooper() == Looper.getMainLooper()) return pointer.point(x, y, press, travelMs)
+        val latch = CountDownLatch(1)
+        val ms = AtomicLong(0L)
+        main.post {
+            ms.set(pointer.point(x, y, press, travelMs))
+            latch.countDown()
+        }
+        if (!latch.await(800L, TimeUnit.MILLISECONDS)) return 0L
+        val total = ms.get()
+        if (total > 0L) {
+            try {
+                Thread.sleep(total + 16L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        return total
     }
 
     /** Immediate tap ring feedback at (x, y) without changing the cursor target. */
@@ -256,6 +323,8 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
                 latch.countDown()
                 return@post
             }
+            // The safety card is touchable; re-stack the non-touchable banner above it so captions stay visible.
+            raiseBanner()
             confirmActive = ConfirmSession(token) { finish?.invoke(false) }
             main.postDelayed(timeoutTask, timeoutMs.coerceAtLeast(500L))
             // Accessibility announcement for screen readers.
@@ -315,6 +384,7 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     override fun close() {
         cancelConfirm(null)
         targetChanged(false)
+        runCatching { if (bannerWindow.parent != null) wm.removeViewImmediate(bannerWindow) }
         runCatching { if (layer.parent != null) wm.removeViewImmediate(layer) }
     }
 }

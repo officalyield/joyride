@@ -74,7 +74,11 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
         if (touch != null && (touch.pending || touch.cancelled || method != "drag" ||
                 id != touch.id || id <= 0 || (phase != "move" && phase != "up"))) return done(false)
         if (phase == "down" && id <= lastId) return done(false)
-        overlay.point(x, y, method == "click" || phase == "down" || (method == "drag" && phase.isEmpty()))
+        // A click's caller already glided Joy to the target and played the press via pointAndWait;
+        // other methods (drag down / cursor) still move the pointer here.
+        if (method != "click") {
+            overlay.point(x, y, phase == "down" || (method == "drag" && phase.isEmpty()))
+        }
         when (method) {
             "skydive_cursor" -> done(true)
             // A 45 ms tap can be dropped by some apps; 70 ms reads reliably as a real finger tap.

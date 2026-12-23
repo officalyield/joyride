@@ -135,7 +135,7 @@ internal class SkydiveInk @JvmOverloads constructor(
         }
         val bubble = SkydiveBubble(d, paint)
         // Keep explicitly requested dark lettering legible.
-        if (Color.luminance(tint) < .18f) bubble.paint.color = 0xf5ffffff.toInt()
+        if (Color.luminance(tint) < .18f) bubble.paint.color = SkydiveBubble.LIGHT_FILL
         val margin = (8*d).roundToInt()
         val maxWidth = (width - 2*(bubble.side + margin)).coerceAtLeast(1)
         val wrap = ceil(Layout.getDesiredWidth(text, paint)).toInt().coerceIn(1, maxWidth)

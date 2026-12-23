@@ -12,6 +12,10 @@ import kotlin.math.roundToInt
 internal class SkydiveBubble(density: Float, text: Paint) : ShapeDrawable(RectShape()) {
     companion object {
         const val TEXT_SIZE = 17f
+        /** Solid dark pill (#101014), 100% opaque so nothing behind it bleeds through or dims it. */
+        const val FILL = 0xff101014.toInt()
+        /** Opaque light bubble used when a caption asks for dark lettering. */
+        const val LIGHT_FILL = 0xffffffff.toInt()
         val typeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
@@ -33,7 +37,7 @@ internal class SkydiveBubble(density: Float, text: Paint) : ShapeDrawable(RectSh
     }
 
     init {
-        paint.color = 0xf5111111.toInt()
+        paint.color = FILL
         paint.setShadowLayer(8 * density, 0f, 4 * density, 0x40000000)
         setPadding(side, top, side, bottom)
     }

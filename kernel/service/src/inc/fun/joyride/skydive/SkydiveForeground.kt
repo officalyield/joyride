@@ -377,6 +377,7 @@ class SkydiveForeground : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        controls?.refreshInsets()
         if (::screen.isInitialized) observe()
     }
 
@@ -391,6 +392,7 @@ class SkydiveForeground : Service() {
             screen.set(bounds)
             executor?.invalidate()
             vision?.resize(bounds.width(), bounds.height())
+            controls?.refreshInsets()
         }
         controls?.targetChanged(next != null)
         target = next

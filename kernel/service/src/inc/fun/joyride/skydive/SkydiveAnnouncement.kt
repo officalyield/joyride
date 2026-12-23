@@ -19,10 +19,60 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
 
+/**
+ * Visibility/opacity bookkeeping for a transient banner. The banner is only ever fully opaque
+ * while visible: a replacement message always restores alpha 1, and the end action of a fade-out
+ * is ignored unless it presents the newest token, so a cancelled animation can never dismiss or
+ * leave the fresh text half-faded.
+ */
+internal class BannerFade {
+    var visible = false
+        private set
+    var alpha = 1f
+        private set
+    var leaving = false
+        private set
+    private var generation = 0
+
+    /** A message is shown or replaced. Returns true when the banner was not visible before. */
+    fun show(): Boolean {
+        generation++
+        leaving = false
+        alpha = 1f
+        val wasVisible = visible
+        visible = true
+        return !wasVisible
+    }
+
+    /** Starts a fade-out. Returns the token its end action must present, or null when nothing to fade. */
+    fun beginFadeOut(): Int? {
+        if (!visible || leaving) return null
+        leaving = true
+        return ++generation
+    }
+
+    /** The fade-out animation ended or was cancelled. True only when it is still the latest one. */
+    fun endFadeOut(token: Int): Boolean {
+        if (!leaving || token != generation) return false
+        leaving = false
+        visible = false
+        alpha = 0f
+        return true
+    }
+
+    fun dismiss() {
+        generation++
+        leaving = false
+        visible = false
+        alpha = 1f
+    }
+}
+
 /** A transient message. Replacing the text starts a fresh reading interval. */
 internal class SkydiveAnnouncement(context: Context, private val durationMs: Long,
     private val besideCursor: Boolean = false) : LinearLayout(context) {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+    private val state = BannerFade()
     private val words = TextView(context).apply {
         maxLines = 5
         ellipsize = TextUtils.TruncateAt.END
@@ -62,8 +112,10 @@ internal class SkydiveAnnouncement(context: Context, private val durationMs: Lon
         }
     }
 
-    private var fading = false
     private val expiry = Runnable { if (besideCursor) fadeOut() else dismiss() }
+
+    /** Keep the current text/visibility while the window is briefly re-parented to re-stack it. */
+    internal var keepOnDetach = false
 
     init {
         visibility = INVISIBLE
@@ -86,49 +138,48 @@ internal class SkydiveAnnouncement(context: Context, private val durationMs: Lon
 
     fun show(value: String, persistent: Boolean = false): Boolean {
         if (!isAttachedToWindow || value.isBlank() || value.length > 8192) return false
-        // A new message cancels any in-flight fade-out so its end action can never dismiss the fresh text.
+        // Mark the new message current BEFORE cancelling the animator: a stale fade-out end action
+        // sees its token is no longer current, so it can never dismiss or dim the fresh text.
+        state.show()
         animate().cancel()
-        if (fading) alpha = 1f
-        fading = false
         dots?.cancel()
         dots = null
         if (besideCursor && persistent && value.endsWith("...") && ValueAnimator.areAnimatorsEnabled()) {
             showConnecting(value)
         } else words.text = value.trim()
         removeCallbacks(expiry)
-        if (visibility != VISIBLE) {
-            visibility = VISIBLE
-            if (!besideCursor) {
-                alpha = 0f
-                translationY = -dp(8).toFloat()
-                animate().alpha(1f).translationY(0f).setDuration(140).start()
-            }
-        }
+        // Streaming transcript deltas replace the text many times a second. Always snap to a fully
+        // opaque, unshifted banner so a cancelled animation can never freeze it half-faded.
+        alpha = 1f
+        translationY = 0f
+        if (visibility != VISIBLE) visibility = VISIBLE
         if (!persistent) postDelayed(expiry, durationMs)
         return true
     }
 
     fun fadeOut() {
-        if (visibility != VISIBLE || fading) return
-        fading = true
+        val token = state.beginFadeOut() ?: return
         removeCallbacks(expiry)
-        animate().alpha(0f).setDuration(160).withEndAction { dismiss() }.start()
+        animate().alpha(0f).setDuration(160).withEndAction {
+            if (state.endFadeOut(token)) dismiss()
+        }.start()
     }
 
     fun dismiss() {
-        if (visibility != VISIBLE) return
+        if (visibility != VISIBLE && !state.visible) return
         removeCallbacks(expiry)
         dots?.cancel()
         dots = null
+        state.dismiss()
         animate().cancel()
         visibility = INVISIBLE
-        fading = false
         alpha = 1f
+        translationY = 0f
         words.text = null
     }
 
     override fun onDetachedFromWindow() {
-        dismiss()
+        if (!keepOnDetach) dismiss()
         super.onDetachedFromWindow()
     }
 }

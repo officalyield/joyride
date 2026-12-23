@@ -180,11 +180,12 @@ internal class GeminiLiveToolExecutor(
         val cx = node.centerX.coerceIn(0, w - 1)
         val cy = node.centerY.coerceIn(0, h - 1)
         val version = ax.contentVersion
-        overlays.point(cx.toFloat(), cy.toFloat(), press = true, travelMs = 120)
+        // Glide Joy smoothly onto the target first; the press ripples on arrival so the tap syncs with it.
+        overlays.pointAndWait(cx.toFloat(), cy.toFloat(), press = true)
         // Prefer the accessibility ACTION_CLICK of the smallest clickable node at the center; nodes that
         // reject it (custom-drawn, games, some WebViews/Compose) fall back to a real dispatchGesture tap.
         val actionClicked = runCatching { ax.clickAt(cx, cy) }.getOrDefault(false)
-        val clicked = actionClicked || clickAt(cx, cy)
+        val clicked = actionClicked || clickAt(cx, cy, glide = false)
         if (!clicked) {
             return error("tap_failed", "터치를 보낼 수 없습니다. 화면이 잠겨 있거나 다른 창이 막고 있을 수 있습니다.")
         }
@@ -223,7 +224,7 @@ internal class GeminiLiveToolExecutor(
         val px = CoordinateMapper.toPixels(x, y, screen.width(), screen.height())
         val before = snapshot()
         val version = ax.contentVersion
-        overlays.point(px[0].toFloat(), px[1].toFloat(), press = true)
+        overlays.pointAndWait(px[0].toFloat(), px[1].toFloat(), press = true)
         val ok = dispatchPath(Path().apply { moveTo(px[0].toFloat(), px[1].toFloat()) }, duration)
         if (!ok) return error("gesture_failed", "길게 누르기를 보낼 수 없습니다")
         val waited = waitForUiSettle(version)
@@ -243,7 +244,7 @@ internal class GeminiLiveToolExecutor(
         val b = CoordinateMapper.toPixels(x2, y2, w, h)
         val before = snapshot()
         val version = ax.contentVersion
-        overlays.point(a[0].toFloat(), a[1].toFloat(), press = true, travelMs = 60)
+        overlays.pointAndWait(a[0].toFloat(), a[1].toFloat(), press = true)
         overlays.point(b[0].toFloat(), b[1].toFloat(), press = false, travelMs = duration)
         val path = Path().apply {
             moveTo(a[0].toFloat(), a[1].toFloat())
@@ -276,7 +277,7 @@ internal class GeminiLiveToolExecutor(
         val startY = sy.toInt().coerceIn(0, (screen.height() - 1).coerceAtLeast(0))
         val endX = ex.toInt().coerceIn(0, (screen.width() - 1).coerceAtLeast(0))
         val endY = ey.toInt().coerceIn(0, (screen.height() - 1).coerceAtLeast(0))
-        overlays.point(startX.toFloat(), startY.toFloat(), press = true, travelMs = 50)
+        overlays.pointAndWait(startX.toFloat(), startY.toFloat(), press = true)
         overlays.point(endX.toFloat(), endY.toFloat(), press = false, travelMs = duration)
         val path = Path().apply {
             moveTo(startX.toFloat(), startY.toFloat())
@@ -468,7 +469,7 @@ internal class GeminiLiveToolExecutor(
         val y = GeminiLiveTools.coord(args, "y")
         if (x.isNaN() || y.isNaN()) return error("invalid_args", "x, y 좌표가 필요합니다")
         val px = CoordinateMapper.toPixels(x, y, screen.width(), screen.height())
-        overlays.point(px[0].toFloat(), px[1].toFloat(), press = false, travelMs = 260)
+        overlays.point(px[0].toFloat(), px[1].toFloat(), press = false)
         val label = args.optString("label", "").trim().take(120)
         if (label.isNotEmpty()) overlays.announce(label)
         return JSONObject().put("ok", true)
@@ -617,10 +618,12 @@ internal class GeminiLiveToolExecutor(
         JSONObject().put("ok", false).put("error", code).put("message", message)
 
     /** 1:1 screen-coordinate tap through Joyride's pointer animation + 70 ms gesture (always on main). */
-    private fun clickAt(px: Int, py: Int): Boolean {
+    private fun clickAt(px: Int, py: Int, glide: Boolean = true): Boolean {
         if (screen.width() <= 0 || screen.height() <= 0) return false
         val x = px.coerceIn(0, screen.width() - 1)
         val y = py.coerceIn(0, screen.height() - 1)
+        // Glide Joy to the target and hover briefly; its press ripple fires exactly on arrival.
+        if (glide) overlays.pointAndWait(x.toFloat(), y.toFloat(), press = true)
         val params = JSONObject().put("x", x).put("y", y)
         return awaitGesture { done ->
             // SkydiveGesture/pointer touch views and animators: must run on the main looper thread.
