@@ -35,6 +35,15 @@ object GeminiLiveProtocol {
     const val MODEL_LIVE_1 = "gemini-live-1"
     const val MODEL_DUPLEX_1 = "gemini-live-duplex-1"
 
+    /** Free-tier Gemini Live over the BidiGenerateContent WebSocket (works with a free Gemini API key). */
+    const val MODEL_FREE_4_LIVE = "gemini-4-live"
+
+    /** BidiGenerateContent WebSocket endpoint (official v1beta route, key as query parameter). */
+    const val BIDI_WS_URL =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+    /** HTTP statuses from Live Interactions that mean "this key has no paid WebRTC access → use free tier". */
+    val FREE_TIER_FALLBACK_CODES = setOf(400, 403, 429)
     /** Fola is the documented default voice on both gemini-live-1 and gemini-live-duplex-1. */
     const val DEFAULT_VOICE = "Fola"
     const val DEFAULT_LANGUAGE = "ko-KR"
@@ -69,9 +78,23 @@ object GeminiLiveProtocol {
             "Gemini Live Duplex 1 (풀듀플렉스 · v1beta)",
             "겹쳐 말하는 풀듀플렉스 AV · 영어 최적화 · minimal 불가(low/medium/high) · 백채널",
         ),
+        ModelOption(
+            MODEL_FREE_4_LIVE,
+            "Gemini 4 Live (무료 티어 · WebSocket)",
+            "무료 등급 Gemini API 키로 사용 가능 · BidiGenerateContent WebSocket 실시간 음성·화면 · 한국어 지원",
+        ),
     )
 
     fun isDuplex(model: String): Boolean = model.trim() == MODEL_DUPLEX_1
+
+    /** `gemini-4-live` runs on BidiGenerateContent WebSocket and supports the free Gemini API tier. */
+    fun isFreeBidi(model: String): Boolean = model.trim().removePrefix("models/") == MODEL_FREE_4_LIVE
+
+    /** The paid Live Interactions WebRTC models (gemini-live-1 / gemini-live-duplex-1). */
+    fun isWebRtc(model: String): Boolean = !isFreeBidi(model)
+
+    /** Live Interactions HTTP statuses that should transparently fall back to the free Bidi WebSocket model. */
+    fun shouldFallbackToFreeTier(status: Int): Boolean = status in FREE_TIER_FALLBACK_CODES
 
     fun thinkingLevelsFor(model: String): List<String> = if (isDuplex(model)) DUPLEX_THINKING_LEVELS else THINKING_LEVELS
 
@@ -93,6 +116,12 @@ object GeminiLiveProtocol {
     fun cancelUrl(interactionId: String, base: String = BASE_URL): String =
         "${interactionsUrl(base)}/${encodeSegment(interactionId)}/cancel"
 
+    /** GET /v1beta/models — validates the API key itself (free and paid keys both answer 200 here). */
+    fun modelsUrl(base: String = BASE_URL): String = "$base/models?pageSize=1000"
+
+    /** wss://…/BidiGenerateContent?key={API_KEY} */
+    fun bidiWebSocketUrl(apiKey: String, base: String = BIDI_WS_URL): String =
+        "$base?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}"
     // ---- Create interaction -------------------------------------------------------------
 
     data class LiveSetupConfig(
@@ -104,8 +133,6 @@ object GeminiLiveProtocol {
         val systemInstruction: String,
         /** Interactions function tools: { "type": "function", "name", "description", "parameters" } */
         val toolDeclarations: List<JSONObject> = emptyList(),
-        val silenceDurationMs: Int = 350,
-        val prefixPaddingMs: Int = 80,
         val store: Boolean = false,
     )
 
@@ -124,16 +151,9 @@ object GeminiLiveProtocol {
         // The API requires speech_config to be an ARRAY of { voice, language }.
         generation.put("speech_config", JSONArray().put(speech))
 
-        // Automatic VAD tuning (manual VAD is WebSocket-only and returns HTTP 400 on :webrtc).
-        generation.put(
-            "audio_config",
-            JSONObject()
-                .put("start_of_speech_sensitivity", "high")
-                .put("end_of_speech_sensitivity", "high")
-                .put("prefix_padding_ms", config.prefixPaddingMs.coerceIn(0, 2000))
-                .put("silence_duration_ms", config.silenceDurationMs.coerceIn(0, 5000))
-                .put("activity_handling", "start_of_activity_interrupts"),
-        )
+        // NOTE: generation_config only carries verified Live Interactions fields (thinking_level + speech_config).
+        // An unverified generation_config.audio_config made create calls fail with HTTP 400
+        // `Unknown name "audio_config"` even for valid keys, so it is intentionally omitted.
 
         val body = JSONObject()
             .put("model", model)
@@ -338,13 +358,22 @@ object GeminiLiveProtocol {
 
     // ---- Errors -------------------------------------------------------------------------
 
-    fun httpErrorFor(status: Int, model: String): String = when (status) {
-        400 -> "요청이 거부되었습니다. 모델($model)·보이스·설정을 확인한 뒤 다시 시도하세요. (HTTP 400)"
-        401, 403 -> "API 키가 올바르지 않거나 Live Interactions 권한이 없습니다. Settings → API 키 변경에서 Gemini API 유료 등급 키를 다시 입력하세요. (HTTP $status)"
-        404 -> "모델 '$model' 또는 세션을 찾을 수 없습니다. Settings에서 모델을 Gemini Live 1로 다시 고르세요. (HTTP 404)"
-        429 -> "Gemini API 할당량/속도 제한을 초과했습니다. 1~2분 뒤 다시 말하거나 Settings에서 OpenRouter :free 폴백을 켜세요. (HTTP 429)"
-        in 500..599 -> "Gemini 서버 오류가 발생했습니다. 잠시 후 다시 시도하세요. (HTTP $status)"
-        else -> "Gemini Live 연결에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요. (HTTP $status)"
+    /**
+     * Actionable Korean error message for an HTTP failure. [serverMessage] is Google's actual
+     * `error.message` — always appended (cleaned) so the real reason is never swallowed.
+     */
+    fun httpErrorFor(status: Int, model: String, serverMessage: String = ""): String {
+        val base = when (status) {
+            400 -> "요청이 거부되었습니다. 모델($model)·보이스·설정을 확인한 뒤 다시 시도하세요. (HTTP 400)"
+            401 -> "API 키가 올바르지 않습니다. Settings → API 키 변경에서 Gemini API 키를 다시 입력하세요. (HTTP 401)"
+            403 -> "이 API 키에는 $model 권한이 없습니다. gemini-live-1·gemini-live-duplex-1(WebRTC)은 유료 등급 Gemini API 키가 필요하고, 무료 키는 Gemini 4 Live(무료 티어 · WebSocket)를 쓰면 됩니다. (HTTP 403)"
+            404 -> "모델 '$model' 또는 세션을 찾을 수 없습니다. Settings에서 모델을 다시 고르세요. (HTTP 404)"
+            429 -> "Gemini API 할당량/속도 제한을 초과했습니다. 1~2분 뒤 다시 시도하거나 Settings에서 OpenRouter :free 폴백을 켜세요. (HTTP 429)"
+            in 500..599 -> "Gemini 서버 오류가 발생했습니다. 잠시 후 다시 시도하세요. (HTTP $status)"
+            else -> "Gemini Live 연결에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요. (HTTP $status)"
+        }
+        val detail = shortenServerMessage(serverMessage)
+        return if (detail.isNotEmpty()) "$base · Google: $detail" else base
     }
 
     fun serverErrorFor(code: String, message: String): String {
@@ -355,10 +384,259 @@ object GeminiLiveProtocol {
             c.contains("invalid_argument") || c.contains("invalid") ->
                 "요청이 올바르지 않습니다. 모델·보이스·도구 설정을 확인하세요."
             c.contains("permission") || c.contains("unauthenticated") || c.contains("api_key") || c.contains("forbidden") ->
-                "API 키 권한을 확인하세요. Live Interactions는 유료 등급 키가 필요합니다. Settings → API 키 변경에서 키를 다시 입력하세요."
+                "API 키 권한을 확인하세요. gemini-live-1·gemini-live-duplex-1(WebRTC)은 유료 등급 키가 필요하고, 무료 키는 Gemini 4 Live(무료 티어 · WebSocket)를 쓰면 됩니다."
             c.contains("not_found") -> "세션 또는 모델을 찾을 수 없습니다. Settings에서 모델을 다시 고르세요."
             else -> if (message.isNotBlank()) "Gemini Live 오류: ${message.take(140)}"
             else "Gemini Live 오류가 발생했습니다 (${code.ifBlank { "unknown" }}). 다시 말해 보세요."
         }
+    }
+
+    /** Extracts and cleans Google's JSON `error.message` from an HTTP error body (or a WS error frame). */
+    fun parseGoogleError(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val text = raw.trim()
+        val message = runCatching {
+            val root = JSONObject(text)
+            root.optJSONObject("error")?.optString("message", "")?.takeIf { it.isNotBlank() }
+                ?: root.optString("message", "")
+        }.getOrNull().orEmpty()
+        val candidate = if (message.isNotBlank()) message else if (text.startsWith("{") || text.startsWith("[")) "" else text
+        return shortenServerMessage(candidate).ifEmpty { null }
+    }
+
+    /** Collapses whitespace and caps Google's server message so it stays readable inside a status line. */
+    fun shortenServerMessage(message: String?, max: Int = 180): String {
+        val clean = message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (clean.length <= max) return clean
+        return clean.take(max - 1).trimEnd() + "…"
+    }
+
+    /** Model ids from a GET /v1beta/models response (`models/gemini-4-live` → `gemini-4-live`). */
+    fun modelNamesFromList(raw: String): List<String> = runCatching {
+        val data = JSONObject(raw).optJSONArray("models") ?: JSONArray()
+        (0 until data.length()).mapNotNull { i ->
+            data.optJSONObject(i)?.optString("name", "")?.removePrefix("models/")?.takeIf { it.isNotBlank() }
+        }
+    }.getOrDefault(emptyList())
+
+    // ---- BidiGenerateContent WebSocket (gemini-4-live · free tier) ----------------------
+
+    data class BidiSetupConfig(
+        val model: String = MODEL_FREE_4_LIVE,
+        val voiceName: String = DEFAULT_VOICE,
+        val languageCode: String = DEFAULT_LANGUAGE,
+        val systemInstruction: String,
+        /** Same Interactions declarations; converted to Bidi `functionDeclarations` (uppercase schema types). */
+        val toolDeclarations: List<JSONObject> = emptyList(),
+        val inputAudioTranscription: Boolean = true,
+        val outputAudioTranscription: Boolean = true,
+    )
+
+    /**
+     * First message of a BidiGenerateContent session:
+     * `{ "setup": { model, generationConfig, systemInstruction, tools: [{ functionDeclarations }],
+     *    inputAudioTranscription: {}, outputAudioTranscription: {} } }`
+     */
+    fun buildBidiSetup(config: BidiSetupConfig): JSONObject {
+        val model = config.model.trim().removePrefix("models/").ifEmpty { MODEL_FREE_4_LIVE }
+        val voiceName = config.voiceName.trim().ifEmpty { DEFAULT_VOICE }
+        val speechConfig = JSONObject().put(
+            "voiceConfig",
+            JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)),
+        )
+        val language = config.languageCode.trim()
+        if (language.isNotEmpty()) speechConfig.put("languageCode", language)
+
+        val generationConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put("speechConfig", speechConfig)
+
+        val setup = JSONObject()
+            .put("model", "models/$model")
+            .put("generationConfig", generationConfig)
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", config.systemInstruction))),
+            )
+        if (config.toolDeclarations.isNotEmpty()) {
+            setup.put(
+                "tools",
+                JSONArray().put(JSONObject().put("functionDeclarations", toBidiFunctionDeclarations(config.toolDeclarations))),
+            )
+        }
+        if (config.inputAudioTranscription) setup.put("inputAudioTranscription", JSONObject())
+        if (config.outputAudioTranscription) setup.put("outputAudioTranscription", JSONObject())
+        return JSONObject().put("setup", setup)
+    }
+
+    /** Converts Interactions tool declarations to Bidi `functionDeclarations` (no `type:function`, uppercase schema types). */
+    fun toBidiFunctionDeclarations(declarations: List<JSONObject>): JSONArray {
+        val out = JSONArray()
+        for (declaration in declarations) {
+            val name = declaration.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val item = JSONObject().put("name", name)
+            val description = declaration.optString("description", "")
+            if (description.isNotEmpty()) item.put("description", description)
+            declaration.optJSONObject("parameters")?.let { item.put("parameters", bidiSchema(it)) }
+            out.put(item)
+        }
+        return out
+    }
+
+    private fun bidiSchema(schema: JSONObject): JSONObject {
+        val out = JSONObject()
+        val keys = schema.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            when (key) {
+                "type" -> out.put("type", schema.optString("type").uppercase(Locale.ROOT))
+                "properties" -> {
+                    val props = schema.optJSONObject("properties") ?: continue
+                    val mapped = JSONObject()
+                    val names = props.keys()
+                    while (names.hasNext()) {
+                        val propName = names.next()
+                        props.optJSONObject(propName)?.let { mapped.put(propName, bidiSchema(it)) }
+                    }
+                    out.put("properties", mapped)
+                }
+                "items" -> schema.optJSONObject("items")?.let { out.put("items", bidiSchema(it)) }
+                "additionalProperties" -> schema.optJSONObject("additionalProperties")?.let { out.put(key, bidiSchema(it)) }
+                else -> out.put(key, schema.get(key))
+            }
+        }
+        return out
+    }
+
+    // ---- BidiGenerateContent client messages --------------------------------------------
+
+    /** realtimeInput.audio: 16 kHz mono PCM16 LE base64. */
+    fun buildBidiRealtimeAudio(pcm: ByteArray, mimeType: String = "audio/pcm;rate=16000"): JSONObject =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "audio",
+                JSONObject().put("mimeType", mimeType).put("data", Base64.getEncoder().encodeToString(pcm)),
+            ),
+        )
+
+    /** realtimeInput.video: one gated JPEG frame (base64). */
+    fun buildBidiRealtimeVideo(jpeg: ByteArray, mimeType: String = VIDEO_MIME): JSONObject =
+        JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "video",
+                JSONObject().put("mimeType", mimeType).put("data", Base64.getEncoder().encodeToString(jpeg)),
+            ),
+        )
+
+    /** Sent when the microphone is muted so the server knows the audio stream paused. */
+    fun buildBidiAudioStreamEnd(): JSONObject =
+        JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true))
+
+    /** Discrete text turn over Bidi. */
+    fun buildBidiClientContentText(text: String): JSONObject =
+        JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject().put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", text))),
+                    ),
+                )
+                .put("turnComplete", true),
+        )
+
+    data class BidiFunctionResponse(val id: String, val name: String, val response: JSONObject)
+
+    fun buildBidiToolResponse(id: String, name: String, result: JSONObject): JSONObject =
+        buildBidiToolResponses(listOf(BidiFunctionResponse(id, name, result)))
+
+    fun buildBidiToolResponses(responses: List<BidiFunctionResponse>): JSONObject {
+        val array = JSONArray()
+        for (r in responses) {
+            array.put(JSONObject().put("id", r.id).put("name", r.name).put("response", r.response))
+        }
+        return JSONObject().put("toolResponse", JSONObject().put("functionResponses", array))
+    }
+
+    // ---- BidiGenerateContent server messages --------------------------------------------
+
+    data class BidiFunctionCall(val id: String, val name: String, val args: JSONObject)
+
+    sealed interface BidiEvent {
+        data object SetupComplete : BidiEvent
+        /** `serverContent.modelTurn.parts[].inlineData` — 24 kHz mono PCM16 LE audio. */
+        data class AudioOutput(val pcm: ByteArray, val mimeType: String) : BidiEvent
+        data class InputTranscription(val text: String) : BidiEvent
+        data class OutputTranscription(val text: String) : BidiEvent
+        data object Interrupted : BidiEvent
+        data object TurnComplete : BidiEvent
+        data class ToolCall(val calls: List<BidiFunctionCall>) : BidiEvent
+        data class ToolCallCancellation(val ids: List<String>) : BidiEvent
+        data class GoAway(val timeLeft: String) : BidiEvent
+        data class ServerError(val code: String, val message: String) : BidiEvent
+    }
+
+    fun parseBidiServerMessage(raw: String): List<BidiEvent> {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val events = ArrayList<BidiEvent>()
+        if (root.has("setupComplete")) events.add(BidiEvent.SetupComplete)
+        root.optJSONObject("serverContent")?.let { parseBidiServerContent(it, events) }
+        root.optJSONObject("toolCall")?.let { toolCall ->
+            val array = toolCall.optJSONArray("functionCalls")
+            val calls = ArrayList<BidiFunctionCall>()
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val call = array.optJSONObject(i) ?: continue
+                    val name = call.optString("name", "").trim()
+                    if (name.isEmpty()) continue
+                    val id = call.optString("id", "").ifBlank { "call_$i" }
+                    val args = call.optJSONObject("args")
+                        ?: runCatching { JSONObject(call.optString("args", "{}")) }.getOrNull()
+                        ?: JSONObject()
+                    calls.add(BidiFunctionCall(id, name, args))
+                }
+            }
+            if (calls.isNotEmpty()) events.add(BidiEvent.ToolCall(calls))
+        }
+        root.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
+            val list = ArrayList<String>()
+            for (i in 0 until ids.length()) ids.optString(i).takeIf { it.isNotBlank() }?.let(list::add)
+            if (list.isNotEmpty()) events.add(BidiEvent.ToolCallCancellation(list))
+        }
+        root.optJSONObject("goAway")?.let { events.add(BidiEvent.GoAway(it.optString("timeLeft", ""))) }
+        root.optJSONObject("error")?.let { error ->
+            events.add(
+                BidiEvent.ServerError(
+                    code = error.optString("code", error.optString("status", "")),
+                    message = error.optString("message", ""),
+                ),
+            )
+        }
+        return events
+    }
+
+    private fun parseBidiServerContent(content: JSONObject, out: MutableList<BidiEvent>) {
+        content.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val inline = part.optJSONObject("inlineData") ?: continue
+                val mime = inline.optString("mimeType", "")
+                val data = inline.optString("data", "")
+                if (data.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
+                val bytes = runCatching { Base64.getDecoder().decode(data) }.getOrNull() ?: continue
+                if (bytes.isNotEmpty()) out.add(BidiEvent.AudioOutput(bytes, mime))
+            }
+        }
+        content.optJSONObject("inputTranscription")?.optString("text", "")?.takeIf { it.isNotEmpty() }
+            ?.let { out.add(BidiEvent.InputTranscription(it)) }
+        content.optJSONObject("outputTranscription")?.optString("text", "")?.takeIf { it.isNotEmpty() }
+            ?.let { out.add(BidiEvent.OutputTranscription(it)) }
+        if (content.optBoolean("interrupted", false)) out.add(BidiEvent.Interrupted)
+        if (content.optBoolean("turnComplete", false)) out.add(BidiEvent.TurnComplete)
     }
 }

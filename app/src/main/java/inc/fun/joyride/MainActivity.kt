@@ -40,10 +40,12 @@ import inc.`fun`.joyride.art.GeminiSettingsView
 import inc.`fun`.joyride.art.HomeView
 import inc.`fun`.joyride.art.KeySetupView
 import inc.`fun`.joyride.art.LiveUiSettings
+import inc.`fun`.joyride.art.OpenRouterPanelView
 import inc.`fun`.joyride.live.OpenRouterFreePicker
 import inc.`fun`.joyride.art.SetupView
 import inc.`fun`.joyride.art.WelcomeView
 import inc.`fun`.joyride.live.GeminiLiveConnectionProbe
+import inc.`fun`.joyride.live.GeminiLiveProtocol
 import inc.`fun`.joyride.live.GeminiLiveSettings
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
@@ -89,6 +91,9 @@ class MainActivity : ComponentActivity() {
     private var keyEditing = false
     private var keyBusy = false
     private var settingsView: GeminiSettingsView? = null
+    private var keyView: KeySetupView? = null
+    /** The OpenRouter :free panel of the currently shown screen (API-key screen or Settings). */
+    private var openRouterPanel: OpenRouterPanelView? = null
     private var openRouterBusy = false
 
     override fun onCreate(state: Bundle?) {
@@ -149,6 +154,9 @@ class MainActivity : ComponentActivity() {
         if (::page.isInitialized && page == next && !rebuild) return
         offerWidget = false
         page = next
+        settingsView = null
+        keyView = null
+        openRouterPanel = null
         val intro = (current as? WelcomeView)?.takeIf {
             next == Page.KEY && it.width > 0 && ValueAnimator.areAnimatorsEnabled()
         }
@@ -161,7 +169,18 @@ class MainActivity : ComponentActivity() {
                 keyEditing = false
                 show(Page.KEY)
             }
-            Page.KEY -> KeySetupView(this, ::goBack, ::testKey, ::openApiKeyPage, keyEditing)
+            Page.KEY -> KeySetupView(
+                this,
+                ::goBack,
+                ::testKey,
+                ::openApiKeyPage,
+                keyEditing,
+                hasOpenRouterKey = settings.hasOpenRouterKey(),
+                openRouterEnabled = settings.openRouterFallbackEnabled,
+                openRouterModel = settings.openRouterModel.takeIf { it.isNotBlank() },
+                onPickOpenRouter = { keyInput -> pickOpenRouter(keyInput) },
+                onOpenRouterStart = { keyView?.let(::startWithOpenRouter) },
+            ).also { keyView = it; openRouterPanel = it.openRouterPanel }
             Page.ACCESS -> SetupView(this, true, ::goBack, ::enableAccess, ::skip)
             Page.HOME -> HomeView(
                 this,
@@ -178,8 +197,8 @@ class MainActivity : ComponentActivity() {
                 isLive = live,
                 openRouterModel = settings.openRouterModel.takeIf { it.isNotBlank() },
                 hasOpenRouterKey = settings.hasOpenRouterKey(),
-                onPickOpenRouter = ::pickOpenRouter,
-            ).also { settingsView = it }
+                onPickOpenRouter = { keyInput -> pickOpenRouter(keyInput) },
+            ).also { settingsView = it; openRouterPanel = it.openRouterPanel }
         }
         pages.addView(screen, MATCH_PARENT, MATCH_PARENT)
         if (intro != null) {
@@ -311,18 +330,37 @@ class MainActivity : ComponentActivity() {
                             screen.showError("키를 안전하게 저장하지 못했습니다: " + (saved.exceptionOrNull()?.message ?: "KeyStore"))
                             return@withContext
                         }
-                        val wasEditing = keyEditing
-                        keyEditing = false
-                        if (wasEditing && setup.getBoolean("finished", false)) {
-                            message = "API 키가 저장되었습니다."
-                            show(if (keyReturn == Page.SETTINGS) Page.SETTINGS else Page.HOME)
-                        } else {
-                            show(Page.ACCESS)
+                        proceedAfterKeySaved()
+                    }
+                    is GeminiLiveConnectionProbe.Result.OkFallbackFreeTier -> {
+                        // Free-tier key: save it cleanly and auto-switch to the free Bidi WebSocket model.
+                        val saved = runCatching { settings.saveApiKey(value) }
+                        if (saved.isFailure) {
+                            screen.showError("키를 안전하게 저장하지 못했습니다: " + (saved.exceptionOrNull()?.message ?: "KeyStore"))
+                            return@withContext
                         }
+                        settings.model = GeminiLiveProtocol.MODEL_FREE_4_LIVE
+                        val reason = GeminiLiveProtocol.shortenServerMessage(result.reason).ifBlank { "HTTP 400/403/429" }
+                        screen.showNotice(
+                            "무료 등급 키예요. 유료 WebRTC(gemini-live-1) 대신 무료 티어 Gemini 4 Live(WebSocket)로 자동 전환해서 저장했습니다. " +
+                                "아래 버튼을 한 번 더 누르면 이 모델로 확인하고 계속합니다.\n사유: $reason",
+                        )
                     }
                     is GeminiLiveConnectionProbe.Result.Failed -> screen.showError(result.message)
                 }
             }
+        }
+    }
+
+    /** Shared continuation after a key was stored (probe Ok or free-tier OpenRouter start). */
+    private fun proceedAfterKeySaved() {
+        val wasEditing = keyEditing
+        keyEditing = false
+        if (wasEditing && setup.getBoolean("finished", false)) {
+            message = "API 키가 저장되었습니다."
+            show(if (keyReturn == Page.SETTINGS) Page.SETTINGS else Page.HOME)
+        } else {
+            show(Page.ACCESS)
         }
     }
 
@@ -356,9 +394,9 @@ class MainActivity : ComponentActivity() {
         show(Page.HOME)
     }
 
-    private fun pickOpenRouter(keyInput: String) {
+    private fun pickOpenRouter(keyInput: String, onPicked: (() -> Unit)? = null) {
         if (openRouterBusy) return
-        val view = settingsView ?: return
+        val view = openRouterPanel ?: return
         val key = keyInput.ifBlank { settings.openRouterKey().orEmpty() }.trim()
         if (key.isEmpty()) {
             view.showOpenRouterStatus("OpenRouter API 키를 먼저 입력하세요.")
@@ -402,10 +440,52 @@ class MainActivity : ComponentActivity() {
                             (if (best.hasAudio) ", 오디오 O" else "") +
                             (if (best.supportsTools) ", 도구 O" else "") + ") · $origin",
                     )
+                    onPicked?.invoke()
                 } else {
                     view.showOpenRouterStatus("모델을 고르지 못했습니다. 잠시 후 다시 시도하세요.")
                 }
             }
+        }
+    }
+
+    /**
+     * First-screen `· 거지새끼를 위한 것 ·` → OpenRouter `:free` save & start right away
+     * (no Gemini API key needed). Enables the fallback, auto-picks the best `:free` vision model
+     * and goes straight to the accessibility/start flow.
+     */
+    private fun startWithOpenRouter(view: KeySetupView) {
+        if (openRouterBusy) return
+        val panel = view.openRouterPanel
+        val keyInput = panel.keyText()
+        val key = keyInput.ifBlank { settings.openRouterKey().orEmpty() }.trim()
+        if (key.isEmpty()) {
+            panel.showOpenRouterStatus("OpenRouter API 키를 먼저 입력하세요.")
+            return
+        }
+        if (keyInput.isNotBlank()) {
+            runCatching { settings.saveOpenRouterKey(keyInput) }.onFailure {
+                panel.showOpenRouterStatus("키를 안전하게 저장하지 못했습니다: " + (it.message ?: "KeyStore"))
+                return
+            }
+        }
+        settings.openRouterFallbackEnabled = true
+        panel.showOpenRouterStatus("OpenRouter :free 비전 모델을 고르는 중…")
+        pickOpenRouter(keyInput) { beginOpenRouterSession() }
+    }
+
+    private fun beginOpenRouterSession() {
+        settings.openRouterFallbackEnabled = true
+        val wasEditing = keyEditing
+        keyEditing = false
+        message = "그지 폴백(OpenRouter :free)이 켜졌습니다. Gemini API 키 없이도 바로 시작합니다."
+        if (wasEditing && setup.getBoolean("finished", false) && keyReturn != Page.SETTINGS) {
+            show(Page.HOME)
+            startVoice()
+        } else if (keyReturn == Page.SETTINGS && wasEditing) {
+            show(Page.SETTINGS)
+        } else {
+            pendingStart = true
+            show(Page.ACCESS)
         }
     }
 

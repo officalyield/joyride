@@ -53,13 +53,10 @@ class GeminiLiveProtocolTest {
         assertEquals("speech_config must be an array", 1, speech.length())
         assertEquals("Fola", speech.getJSONObject(0).getString("voice"))
         assertEquals("ko-KR", speech.getJSONObject(0).getString("language"))
-        val audio = generation.getJSONObject("audio_config")
-        assertEquals("high", audio.getString("start_of_speech_sensitivity"))
-        assertEquals("high", audio.getString("end_of_speech_sensitivity"))
-        assertEquals(80, audio.getInt("prefix_padding_ms"))
-        assertEquals(350, audio.getInt("silence_duration_ms"))
-        assertEquals("start_of_activity_interrupts", audio.getString("activity_handling"))
-        assertFalse("manual VAD is rejected on :webrtc", audio.has("vad_mode"))
+        assertFalse(
+            "unverified audio_config caused HTTP 400 Unknown name audio_config — must not be sent",
+            generation.has("audio_config"),
+        )
 
         val tools = body.getJSONArray("tools")
         assertEquals(GeminiLiveTools.NAMES.size, tools.length())
@@ -234,6 +231,46 @@ class GeminiLiveProtocolTest {
         assertTrue(GeminiLiveProtocol.httpErrorFor(429, "gemini-live-1").contains("할당량"))
         assertTrue(GeminiLiveProtocol.httpErrorFor(503, "gemini-live-1").contains("503"))
         assertTrue(GeminiLiveProtocol.httpErrorFor(400, "gemini-live-1").contains("400"))
+    }
+
+    @Test fun httpErrorForAlwaysAppendsGoogleServerMessageCleanly() {
+        val raw = """{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"audio_config\" at 'generation_config'","status":"INVALID_ARGUMENT"}}"""
+        val server = GeminiLiveProtocol.parseGoogleError(raw)
+        assertEquals("Invalid JSON payload received. Unknown name \"audio_config\" at 'generation_config'", server)
+        val message = GeminiLiveProtocol.httpErrorFor(400, "gemini-live-1", server.orEmpty())
+        assertTrue(message.contains("HTTP 400"))
+        assertTrue("the real server reason must never be swallowed", message.contains("Unknown name \"audio_config\""))
+        assertTrue(message.contains("Google:"))
+
+        // whitespace is collapsed and over-long messages are shortened cleanly with an ellipsis
+        val long = "x".repeat(400)
+        assertTrue(GeminiLiveProtocol.shortenServerMessage("a\n\n b   $long").endsWith("…"))
+        assertTrue(GeminiLiveProtocol.shortenServerMessage("a\n\n b   $long").length <= 180)
+        assertEquals("a b", GeminiLiveProtocol.shortenServerMessage("  a\n b  "))
+        assertEquals(null, GeminiLiveProtocol.parseGoogleError(""))
+        assertEquals("plain text error", GeminiLiveProtocol.parseGoogleError("plain text error"))
+        assertEquals(null, GeminiLiveProtocol.parseGoogleError("{\"nope\":true}"))
+    }
+
+    @Test fun freeTierFallbackCoversExactly400_403_429() {
+        assertTrue(GeminiLiveProtocol.shouldFallbackToFreeTier(400))
+        assertTrue(GeminiLiveProtocol.shouldFallbackToFreeTier(403))
+        assertTrue(GeminiLiveProtocol.shouldFallbackToFreeTier(429))
+        assertFalse(GeminiLiveProtocol.shouldFallbackToFreeTier(401))
+        assertFalse(GeminiLiveProtocol.shouldFallbackToFreeTier(404))
+        assertFalse(GeminiLiveProtocol.shouldFallbackToFreeTier(500))
+    }
+
+    @Test fun modelsIncludeFreeGemini4LiveWebSocketOption() {
+        val free = GeminiLiveProtocol.MODELS.firstOrNull { it.id == GeminiLiveProtocol.MODEL_FREE_4_LIVE }
+        assertEquals("gemini-4-live", free?.id)
+        assertEquals("Gemini 4 Live (무료 티어 · WebSocket)", free?.label)
+        assertTrue(GeminiLiveProtocol.isFreeBidi("gemini-4-live"))
+        assertTrue(GeminiLiveProtocol.isFreeBidi("models/gemini-4-live"))
+        assertFalse(GeminiLiveProtocol.isFreeBidi("gemini-live-1"))
+        assertFalse(GeminiLiveProtocol.isFreeBidi("gemini-live-duplex-1"))
+        assertTrue(GeminiLiveProtocol.isWebRtc("gemini-live-1"))
+        assertFalse(GeminiLiveProtocol.isWebRtc("gemini-4-live"))
     }
 
     @Test fun systemPromptCoversToolsSafetyAndDuplexAddendum() {

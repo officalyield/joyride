@@ -14,7 +14,15 @@
   - (선택) `POST /v1beta/interactions/{id}/auth_tokens` → 단기 `auth_tokens/...` 토큰
   - `POST /v1beta/interactions/{id}:webrtc` — `{ "offer_sdp": "..." }` → `{ "answer_sdp": "..." }`
   - 클라이언트가 SDP offer **전에** `"events"` DataChannel을 만들고, JSON 이벤트를 교환합니다.
-- **모델**: `gemini-live-1` (GA 기본, 한국어 70+ 언어, `thinking_level: "minimal"` 기본) · `gemini-live-duplex-1` (풀듀플렉스 v1beta 옵션, `low/medium/high`, `minimal` 자동 보정).
+- **모델**: `gemini-live-1` (GA 기본, 한국어 70+ 언어, `thinking_level: "minimal"` 기본) · `gemini-live-duplex-1` (풀듀플렉스 v1beta 옵션, `low/medium/high`, `minimal` 자동 보정). WebRTC Live Interactions는 **유료 등급 Gemini API 키**가 필요하고, 무료 키는 아래 `gemini-4-live` BidiGenerateContent WebSocket으로 자동 전환됩니다.
+- **HTTP 400 수정**: 이전 버전은 검증되지 않은 `generation_config.audio_config`를 보내 유효한 키도 `HTTP 400 Unknown name "audio_config"`로 실패했습니다. 지금은 검증된 `thinking_level` + `speech_config` 배열만 보내고, 실패 시 Google의 실제 `error.message`를 항상 에러 문구에 붙입니다.
+- **무료 티어 자동 폴백 (`gemini-4-live` · BidiGenerateContent WebSocket)**:
+  - 엔드포인트 `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`
+  - `setup`: `model: models/gemini-4-live`, `generationConfig.responseModalities: ["AUDIO"]`, `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`, `systemInstruction`, `tools: [{ functionDeclarations }]`, `inputAudioTranscription`/`outputAudioTranscription`
+  - 오디오: `AudioRecord` 16 kHz 모노 PCM16(`VOICE_COMMUNICATION` + `AcousticEchoCanceler`) → `realtimeInput.audio`(`audio/pcm;rate=16000`) 40 ms 청크, 음소거 시 `audioStreamEnd`. 출력은 `AudioTrack` 24 kHz 모노 PCM16 저지연 스트리밍 ← `serverContent.modelTurn.parts[].inlineData`, `interrupted` 시 즉시 플러시.
+  - 영상·도구·오버레이·`SafetyGate`·컴팩트 AX 트리·`OnDemandVisionGate`는 WebRTC 엔진과 100% 동일한 파이프라인을 재사용합니다(`realtimeInput.video`, `toolCall.functionCalls[]` → `toolResponse.functionResponses[]`).
+  - **`Test connection & save` (`GeminiLiveConnectionProbe`)**: 먼저 `GET /v1beta/models`로 키 자체를 검증 → `gemini-4-live`면 바로 저장 가능 → 유료 모델(`gemini-live-1`/`gemini-live-duplex-1`)이 HTTP 400/403/429로 거부되면 키를 저장하고 모델을 `gemini-4-live`로 자동 전환한 뒤 사유(Google 메시지)를 보여 줍니다.
+  - **세션 시작 (`SkydiveForeground`)**: 유료 WebRTC `POST /v1beta/interactions`가 HTTP 400/403/429로 실패하면 같은 웜 캡처·오버레이·도구 실행기 위에서 `GeminiBidiLiveSession`으로 **1회** 자동 전환하고 한국어로 짧게 알립니다.
 - **보이스**: 기본 `Fola` (공식 기본값), 언어 `ko-KR`. `speech_config`는 배열 규격 `[{ "voice": "...", "language": "..." }]`.
 - **오디오**: Joyride의 WebRTC 스택(`JavaAudioDeviceModule` + 하드웨어 AEC/NS)으로 **Opus RTP 트랙** 송수신. 음소거는 `micTrack.enabled=false`로만 처리(WebRTC DataChannel에서 `input.audio.*`는 서버가 거부).
 - **영상**: 연속 RTP 비디오 트랙을 붙이지 않고, **On-Demand Burst Vision** 게이트가 허용한 순간에만 `input.video.append` JPEG(DataChannel, raw < 48 KiB)로 보냅니다. → 유휴 시 **0프레임**.
@@ -45,8 +53,9 @@
   - 결제/송금/삭제/제거/초기화/로그아웃/transfer/delete/uninstall 등 위험 동작은 접근성 오버레이 **물리 확인 탭**을 받아야만 진행.
 - **암호화 키 저장**: Gemini API 키와 OpenRouter API 키 모두 `AndroidKeyStore` AES-256-GCM(alias 분리)으로 암호화 저장.
 
-### 4. 이스터에그: `그지를 위한 메뉴` — OpenRouter `:free` 폴백
-설정 맨 아래의 작은 **`· 그지를 위한 메뉴 ·`** 버튼을 누르면 열립니다(기본은 꺼짐 · 기본 엔진은 항상 Gemini Live WebRTC).
+### 4. 이스터에그: `그지를 위한 메뉴` / `거지새끼를 위한 것` — OpenRouter `:free` 폴백
+- **첫 API 키 화면 맨 아래의 `· 거지새끼를 위한 것 ·`** 을 누르면 같은 OpenRouter `:free` 패널(키 입력 · `그지 폴백 사용` 스위치 · 자동 선택 모델 · `다시 고르기 / 테스트` · `OpenRouter :free 저장하고 바로 시작`)이 열립니다. **Gemini API 키 없이도** 모델을 자동 선택해 저장하고 바로 세션을 시작합니다.
+- 설정 맨 아래의 **`· 그지를 위한 메뉴 ·`** 도 같은 패널을 엽니다(기본은 꺼짐 · 기본 엔진은 항상 Gemini Live).
 - **암호화된 OpenRouter API 키** 입력 + `그지 폴백 사용` 스위치 + **`다시 고르기 / 테스트`** 버튼.
 - **`OpenRouterFreePicker.kt`**:
   - `https://openrouter.ai/api/v1/models`를 동적 조회(10분 캐시, 오프라인 시 큐레이션 목록).
@@ -121,15 +130,15 @@ export ANDROID_HOME=/path/to/android-sdk
 
 ### 기기 설치 및 사용
 1. `adb install -r app/build/outputs/apk/debug/app-debug.apk`
-2. 앱 실행 → 접근성 설정에서 **Joyride Controls** 사용 → **Gemini Live API 키** 붙여넣고 `Test connection & save` (Live Interactions는 유료 등급 Gemini API 키가 필요합니다).
+2. 앱 실행 → 접근성 설정에서 **Joyride Controls** 사용 → **Gemini API 키** 붙여넣고 `Test connection & save`. 무료 등급 키도 동작하며(자동으로 `gemini-4-live` 무료 티어 WebSocket), 유료 등급 키는 `gemini-live-1` WebRTC로 연결됩니다. Gemini 키가 없으면 첫 화면 맨 아래 `· 거지새끼를 위한 것 ·`에서 OpenRouter `:free`로 바로 시작하세요.
 3. Joyride 오브/위젯/타일로 세션 시작 → 마이크 권한 허용 → 화면 공유(MediaProjection) 동의(거부해도 접근성 스크린샷 폴백으로 동작) → 말로 지시.
-4. 무료 등급 절약: 설정에서 `On-Demand 절약`(기본) 유지. OpenRouter 이스터에그는 설정 맨 아래 `· 그지를 위한 메뉴 ·`에서만.
+4. 무료 등급 절약: 설정에서 `On-Demand 절약`(기본) 유지.
 
 ---
 
 ## 검증 상태
-- **로컬 검증 완료**: `./gradlew testDebugUnitTest` — 18개 테스트 클래스 / 92개 테스트 모두 통과. `./gradlew assembleDebug` — 28 MB debug APK 생성 확인. `./gradlew compileDebugKotlin` 성공.
-- **로컬 미검증**: 실제 기기에서의 WebRTC 미디어/오디오 실주행, OpenRouter 실키 호출(네트워크/키 필요), `assembleRelease`의 R8 최소화 단계(이 샌드박스의 Gradle 데몬 JVM이 R8 중 크래시 — 코드 컴파일은 통과; CI(GitHub Actions, JDK 21 + SDK 37)에서 빌드하도록 워크플로 제공).
+- **로컬 검증 완료**: `./gradlew testDebugUnitTest` — 19개 테스트 클래스 / 103개 테스트 모두 통과 (그중 `inc.fun.joyride.live.*` 8개 클래스 / 67개). `./gradlew assembleDebug` — 약 29 MB debug APK 생성 확인. `./gradlew compileReleaseKotlin` 성공.
+- **로컬 미검증**: 실제 기기에서의 Bidi WebSocket/WebRTC 미디어 실주행, 무료 키 실호출(네트워크/키 필요), `assembleRelease`의 R8 최소화 단계(이 샌드박스의 Gradle 데몬 JVM이 R8 중 크래시 — 코드 컴파일은 통과).
 - **문서 검증 시점**: 2026-12-23. Gemini Live Interactions API는 `v1beta` 실험적 단계이므로 변경될 수 있습니다.
 
 ## 라이선스

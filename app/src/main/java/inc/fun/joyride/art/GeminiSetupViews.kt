@@ -15,9 +15,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Spinner
 import android.widget.Switch
+import android.widget.TextView
 import inc.`fun`.joyride.R
 import inc.`fun`.joyride.live.GeminiLiveProtocol
 import inc.`fun`.joyride.live.VisionMode
@@ -65,18 +65,116 @@ private fun Context.fieldRow(label: String, control: View, helper: String? = nul
     }
 }
 
-/** Clean Gemini Live API key onboarding: paste → real Live Interactions create test → encrypted save. */
+/**
+ * Shared OpenRouter `:free` fallback panel (the "거지새끼를 위한 것" easter egg).
+ * Used both by Settings (`· 그지를 위한 메뉴 ·`) and at the bottom of the very first API-key screen
+ * (`· 거지새끼를 위한 것 ·`) so a user with no Gemini key can pick & save an OpenRouter `:free` vision
+ * model and start right away. Auto-ranking lives in OpenRouterFreePicker: 1 속도 > 2 지능 > 3 audio > 4 live.
+ */
+internal class OpenRouterPanelView(
+    context: Context,
+    hasOpenRouterKey: Boolean,
+    fallbackEnabled: Boolean,
+    initialModel: String?,
+    private val onPick: (String) -> Unit,
+) : LinearLayout(context) {
+    private val keyField = context.inputField(
+        if (hasOpenRouterKey) "저장됨 — 새 키 입력 시 교체" else "sk-or-v1-...",
+        "",
+    )
+    val switch = Switch(context).apply {
+        isChecked = fallbackEnabled
+        setTextColor(Color.WHITE)
+        textSize = 14f
+        text = "그지 폴백 사용 (OpenRouter :free · 기본 엔진은 Gemini Live)"
+        showText = true
+        setOnCheckedChangeListener { _, _ -> }
+    }
+    private val modelLabel = TextView(context).apply {
+        textSize = 13f
+        setTextColor(0xff67b3ff.toInt())
+        text = "현재 자동 선택된 모델: " + (initialModel?.takeIf { it.isNotBlank() } ?: "아직 없음 — 다시 고르기/테스트를 눌러 주세요")
+    }
+    private val status = TextView(context).apply {
+        textSize = 12f
+        setTextColor(0xffa1a1a6.toInt())
+        visibility = GONE
+    }
+    val pickButton = Button(context).apply {
+        text = "다시 고르기 / 테스트"
+        setOnClickListener {
+            status.visibility = VISIBLE
+            status.text = "OpenRouter :free 모델 목록을 확인하고 속도 > 지능 > audio > live 순으로 :free 비전 모델을 고릅니다…"
+            onPick(keyField.text?.toString()?.trim().orEmpty())
+        }
+    }
+
+    init {
+        orientation = VERTICAL
+        visibility = GONE
+        setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(16).toFloat()
+            setColor(0x14ffffff)
+            setStroke(1, 0x33ffffff)
+        }
+        addView(context.label("거지새끼를 위한 무료 폴백 (OpenRouter :free)", 15, Color.WHITE).apply { gravity = Gravity.START })
+        addView(
+            context.label(
+                "Gemini API 키 없이도 OpenRouter :free 비전 모델(:free + 이미지 입력 가능 필수 · 1 속도 > 2 지능 > 3 audio > 4 live 순 자동 선택)로 화면을 보고 조작합니다. " +
+                    "음성은 Android 음성인식(ko-KR)+TTS로 듣고 말하며, 오디오 입력을 지원하는 모델이면 최근 8초 녹음(WAV)도 함께 보냅니다. " +
+                    "429/503/404/타임아웃이면 다음 :free 모델로 즉시 넘어가고 60초 동안 식혀 둡니다.",
+                12,
+                0xffa1a1a6.toInt(),
+            ).apply { gravity = Gravity.START },
+            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) },
+        )
+        addView(keyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(switch, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(modelLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(pickButton, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
+        addView(status, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+    }
+
+    fun keyText(): String = keyField.text?.toString()?.trim().orEmpty()
+
+    fun fallbackEnabled(): Boolean = switch.isChecked
+
+    fun toggle() {
+        visibility = if (visibility == VISIBLE) GONE else VISIBLE
+    }
+
+    fun showOpenRouterModel(id: String?) {
+        modelLabel.post {
+            modelLabel.text = "현재 자동 선택된 모델: " + (id?.takeIf { it.isNotBlank() } ?: "없음 — :free 비전 모델을 찾지 못했습니다")
+        }
+    }
+
+    fun showOpenRouterStatus(text: String) {
+        status.post {
+            status.visibility = VISIBLE
+            status.text = text
+        }
+    }
+}
+
+/** Clean Gemini Live API key onboarding: paste → real key/model check → encrypted save. */
 internal class KeySetupView(
     context: Context,
     private val back: () -> Unit,
     private val test: (String) -> Unit,
     private val getKey: () -> Unit,
     editing: Boolean,
+    hasOpenRouterKey: Boolean = false,
+    openRouterEnabled: Boolean = false,
+    openRouterModel: String? = null,
+    onPickOpenRouter: (String) -> Unit = {},
+    private val onOpenRouterStart: () -> Unit = {},
 ) : LinearLayout(context) {
     private val heading = context.title(if (editing) "Gemini Live API 키 변경" else "I'm powered by Gemini Live")
     private val detail = context.label(
         if (editing) "새 API 키를 입력하고 연결을 확인한 뒤 저장합니다."
-        else "Google AI Studio(유료 등급)에서 발급받은 Gemini API 키를 붙여넣으세요. WebRTC 직결로 음성·화면이 Google Gemini Live에 흐릅니다. 키는 AndroidKeyStore AES‑GCM으로 암호화되어 이 기기에만 저장됩니다.",
+        else "Google AI Studio에서 발급받은 Gemini API 키를 붙여넣으세요. 무료 등급 키는 Gemini 4 Live(무료 티어 · WebSocket)로, 유료 등급 키는 gemini-live-1 WebRTC로 바로 연결됩니다. 키는 AndroidKeyStore AES‑GCM으로 암호화되어 이 기기에만 저장됩니다.",
         color = 0xffa1a1a6.toInt(),
     ).apply { gravity = Gravity.START }
     private val input = context.inputField("AIza...", "").apply {
@@ -102,10 +200,28 @@ internal class KeySetupView(
         setOnClickListener { getKey() }
     }
     private val note = context.label(
-        "세션 중 마이크 오디오(RTP Opus)와 화면 비디오(RTP H.264)가 WebRTC로 Google Gemini Live에 직접 전송됩니다. 화면 공유는 시작할 때마다 한 번 더 동의합니다.",
+        "세션 중 마이크 오디오와 화면(필요할 때만 JPEG)이 Google Gemini Live로 직접 전송됩니다. 화면 공유는 시작할 때마다 한 번 더 동의합니다.",
         12,
         0xff7d7d86.toInt(),
     ).apply { gravity = Gravity.START }
+
+    // ---- Bottom easter egg: `· 거지새끼를 위한 것 ·` → OpenRouter :free right on the first screen ----
+    val openRouterPanel = OpenRouterPanelView(context, hasOpenRouterKey, openRouterEnabled, openRouterModel, onPickOpenRouter)
+    private val openRouterStart = context.pill("OpenRouter :free 저장하고 바로 시작", primary = false) {
+        onOpenRouterStart()
+    }.apply { visibility = GONE }
+    private val eggLink = TextView(context).apply {
+        text = "· 거지새끼를 위한 것 ·"
+        textSize = 12f
+        gravity = Gravity.CENTER
+        setTextColor(0x99a1a1a6.toInt())
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(8), context.dp(20), context.dp(8), context.dp(6))
+        setOnClickListener {
+            openRouterPanel.toggle()
+            openRouterStart.visibility = if (openRouterPanel.visibility == VISIBLE) VISIBLE else GONE
+        }
+    }
 
     init {
         orientation = VERTICAL
@@ -123,6 +239,9 @@ internal class KeySetupView(
         addView(action, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(link, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(note, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) })
+        addView(eggLink, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
+        addView(openRouterPanel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
+        addView(openRouterStart, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
     }
 
     private fun submit() {
@@ -139,10 +258,10 @@ internal class KeySetupView(
     fun showBusy() {
         action.isEnabled = false
         action.alpha = 0.6f
-        action.text = "Gemini Live 연결 확인 중…"
+        action.text = "연결 확인 중…"
         status.visibility = VISIBLE
         status.setTextColor(0xffa1a1a6.toInt())
-        status.text = "Live Interactions 세션을 생성해 API 키와 모델을 확인합니다."
+        status.text = "API 키와 모델 연결을 확인합니다."
     }
 
     fun showError(message: String) {
@@ -151,6 +270,16 @@ internal class KeySetupView(
         action.text = "Test connection & save"
         status.visibility = VISIBLE
         status.setTextColor(0xffff6b6b.toInt())
+        status.text = message
+    }
+
+    /** Free-tier auto-switch notice: the key is already saved and the model is now gemini-4-live. */
+    fun showNotice(message: String) {
+        action.isEnabled = true
+        action.alpha = 1f
+        action.text = "무료 티어로 계속 →"
+        status.visibility = VISIBLE
+        status.setTextColor(0xff67b3ff.toInt())
         status.text = message
     }
 
@@ -170,9 +299,9 @@ internal class GeminiSettingsView(
     private val save: (LiveUiSettings) -> Unit,
     private val changeKey: () -> Unit,
     isLive: Boolean,
-    private val openRouterModel: String? = null,
-    private val hasOpenRouterKey: Boolean = false,
-    private val onPickOpenRouter: (String) -> Unit = {},
+    openRouterModel: String? = null,
+    hasOpenRouterKey: Boolean = false,
+    onPickOpenRouter: (String) -> Unit = {},
 ) : LinearLayout(context) {
     private val models = GeminiLiveProtocol.MODELS.map { it.id }
     private val labels = GeminiLiveProtocol.MODELS.map { "${it.label}\n${it.note}" }
@@ -221,59 +350,14 @@ internal class GeminiSettingsView(
         setOnCheckedChangeListener { _, _ -> }
     }
 
-    // ---- Easter egg: OpenRouter :free fallback panel ------------------------------------
-    private val openRouterKeyField = context.inputField(
-        if (hasOpenRouterKey) "저장됨 — 새 키 입력 시 교체" else "sk-or-v1-...",
-        "",
+    // ---- Easter egg: OpenRouter :free fallback panel (shared with the first API-key screen) ----
+    val openRouterPanel = OpenRouterPanelView(
+        context,
+        hasOpenRouterKey,
+        current.openRouterFallbackEnabled,
+        openRouterModel,
+        onPickOpenRouter,
     )
-    private val openRouterSwitch = Switch(context).apply {
-        isChecked = current.openRouterFallbackEnabled
-        setTextColor(Color.WHITE)
-        textSize = 14f
-        text = "그지 폴백 사용 (OpenRouter :free · 기본 엔진은 Gemini Live WebRTC)"
-        showText = true
-        setOnCheckedChangeListener { _, _ -> }
-    }
-    private val openRouterModelLabel = TextView(context).apply {
-        textSize = 13f
-        setTextColor(0xff67b3ff.toInt())
-        text = "현재 자동 선택된 모델: " + (openRouterModel?.takeIf { it.isNotBlank() } ?: "아직 없음 — 다시 고르기/테스트를 눌러 주세요")
-    }
-    private val openRouterStatus = TextView(context).apply {
-        textSize = 12f
-        setTextColor(0xffa1a1a6.toInt())
-        visibility = GONE
-    }
-    private val openRouterPickButton = Button(context).apply {
-        text = "다시 고르기 / 테스트"
-        setOnClickListener {
-            openRouterStatus.visibility = VISIBLE
-            openRouterStatus.text = "OpenRouter :free 모델 목록을 확인하고 속도 > 지능 > audio > live 순으로 :free 비전 모델을 고릅니다…"
-            onPickOpenRouter(openRouterKeyField.text?.toString()?.trim().orEmpty())
-        }
-    }
-    private val openRouterPanel = LinearLayout(context).apply {
-        orientation = VERTICAL
-        visibility = GONE
-        setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
-        setBackgroundColor(0x14ffffff)
-        addView(context.label("그지를 위한 무료 폴백 (OpenRouter :free)", 15, Color.WHITE))
-        addView(
-            context.label(
-                "이 메뉴는 이스터에그예요. Gemini Live 없이도 OpenRouter :free 비전 모델(:free + 이미지 필수 기본 · 속도 > 지능 > audio > live 순 자동 선택)로 화면을 보고 조작합니다. " +
-                    "음성은 Android 음성인식(ko-KR)+TTS로 듣고 말하며, 오디오 입력을 지원하는 모델이면 최근 8초 녹음(WAV)도 함께 보냅니다. " +
-                    "429/503/404/타임아웃이면 다음 :free 모델로 즉시 넘어가고 60초 동안 식혀 둡니다.",
-                12,
-                0xffa1a1a6.toInt(),
-            ),
-            LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) },
-        )
-        addView(openRouterKeyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(openRouterSwitch, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(10) })
-        addView(openRouterModelLabel, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(openRouterPickButton, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
-        addView(openRouterStatus, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
-    }
 
     init {
         orientation = VERTICAL
@@ -289,9 +373,9 @@ internal class GeminiSettingsView(
 
         body.addView(
             context.fieldRow(
-                "모델 (Live Interactions · WebRTC)",
+                "모델 (Gemini Live)",
                 modelSpinner,
-                "WebRTC가 기본 전송입니다. Gemini Live 1(GA)은 한국어·멀티스텝 도구 호출에 최적, Duplex 1은 겹쳐 말하는 풀듀플렉스(영어 최적화).",
+                "무료 등급 키 → Gemini 4 Live(무료 티어 · WebSocket). 유료 등급 키 → gemini-live-1 / gemini-live-duplex-1(WebRTC). 유료 모델이 거부되면 무료 티어로 자동 전환합니다.",
             ),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(20) },
         )
@@ -307,7 +391,7 @@ internal class GeminiSettingsView(
             context.fieldRow(
                 "생각 수준 (thinkingLevel)",
                 thinkingSpinner,
-                "Live Interactions는 소문자(minimal/low/medium/high). Duplex 1은 minimal을 거부합니다.",
+                "Live Interactions(WebRTC)는 소문자(minimal/low/medium/high). Duplex 1은 minimal을 거부합니다. gemini-4-live(WebSocket)는 이 값을 쓰지 않습니다.",
             ),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) },
         )
@@ -321,9 +405,9 @@ internal class GeminiSettingsView(
         )
         body.addView(
             context.fieldRow(
-                "화면 화질 프로필 (DataChannel JPEG)",
+                "화면 화질 프로필 (JPEG)",
                 visionProfileSpinner,
-                "input.video.append 프레임 해상도/품질(640~1024px, q60~72, 48 KiB 이하 자동 압축). 화면이 그대로면 해시 비교로 전송을 건너뜁니다.",
+                "프레임 해상도/품질(640~1024px, q60~72, 48 KiB 이하 자동 압축). 화면이 그대로면 해시 비교로 전송을 건너뜁니다.",
             ),
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) },
         )
@@ -344,9 +428,7 @@ internal class GeminiSettingsView(
             textSize = 11f
             setTextColor(0x55a1a1a6)
             setPadding(context.dp(8), context.dp(16), context.dp(8), context.dp(4))
-            setOnClickListener {
-                openRouterPanel.visibility = if (openRouterPanel.visibility == VISIBLE) GONE else VISIBLE
-            }
+            setOnClickListener { openRouterPanel.toggle() }
         }
         body.addView(eggButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(8) })
         addView(body, MATCH_PARENT, WRAP_CONTENT)
@@ -368,22 +450,13 @@ internal class GeminiSettingsView(
                 visionMode = VisionMode.entries[modeIndex],
                 visionProfile = VisionProfile.entries[profileIndex],
                 showAxOverlay = axSwitch.isChecked,
-                openRouterKeyInput = openRouterKeyField.text?.toString()?.trim().orEmpty(),
-                openRouterFallbackEnabled = openRouterSwitch.isChecked,
+                openRouterKeyInput = openRouterPanel.keyText(),
+                openRouterFallbackEnabled = openRouterPanel.fallbackEnabled(),
             ),
         )
     }
 
-    fun showOpenRouterModel(id: String?) {
-        openRouterModelLabel.post {
-            openRouterModelLabel.text = "현재 자동 선택된 모델: " + (id?.takeIf { it.isNotBlank() } ?: "없음 — :free 비전 모델을 찾지 못했습니다")
-        }
-    }
+    fun showOpenRouterModel(id: String?) = openRouterPanel.showOpenRouterModel(id)
 
-    fun showOpenRouterStatus(text: String) {
-        openRouterStatus.post {
-            openRouterStatus.visibility = VISIBLE
-            openRouterStatus.text = text
-        }
-    }
+    fun showOpenRouterStatus(text: String) = openRouterPanel.showOpenRouterStatus(text)
 }

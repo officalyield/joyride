@@ -25,6 +25,8 @@ import inc.`fun`.joyride.R
 import inc.`fun`.joyride.StartWidget
 import inc.`fun`.joyride.live.AccessibilityAxReader
 import inc.`fun`.joyride.live.AxSnapshot
+import inc.`fun`.joyride.live.GeminiBidiLiveSession
+import inc.`fun`.joyride.live.GeminiLiveProtocol
 import inc.`fun`.joyride.live.GeminiLiveSession
 import inc.`fun`.joyride.live.LiveEngine
 import inc.`fun`.joyride.live.OpenRouterFallbackSession
@@ -59,6 +61,8 @@ class SkydiveForeground : Service() {
     private val startedAt = SystemClock.elapsedRealtime()
     private lateinit var ax: SkydiveWindows
     private lateinit var screen: Rect
+    /** One-shot guard: a rejected paid WebRTC start falls back to gemini-4-live only once per session. */
+    private var freeTierFallbackUsed = false
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
     private var executor: GeminiLiveToolExecutor? = null
@@ -208,6 +212,7 @@ class SkydiveForeground : Service() {
             return START_NOT_STICKY
         }
         settings = prefs
+        freeTierFallbackUsed = false
         ax = access
         ax.dismissEndAlert()
         val manager = getSystemService(NotificationManager::class.java)!!
@@ -264,8 +269,9 @@ class SkydiveForeground : Service() {
                 },
             )
             executor = toolExecutor
-            val session: LiveEngine = if (useFallback) {
-                OpenRouterFallbackSession(
+            val model = prefs.model
+            val session: LiveEngine = when {
+                useFallback -> OpenRouterFallbackSession(
                     context = applicationContext,
                     settings = prefs,
                     apiKey = openRouterKey!!,
@@ -273,13 +279,20 @@ class SkydiveForeground : Service() {
                     toolRunner = { call -> toolExecutor.execute(call) },
                     snapshotProvider = { toolExecutor.snapshot(force = true) },
                 )
-            } else {
-                GeminiLiveSession(
+                GeminiLiveProtocol.isFreeBidi(model) -> GeminiBidiLiveSession(
                     context = applicationContext,
                     settings = prefs,
                     apiKey = geminiKey!!,
                     listener = sessionListener,
                     toolRunner = { call -> toolExecutor.execute(call) },
+                )
+                else -> GeminiLiveSession(
+                    context = applicationContext,
+                    settings = prefs,
+                    apiKey = geminiKey!!,
+                    listener = sessionListener,
+                    toolRunner = { call -> toolExecutor.execute(call) },
+                    onPaidTierFailure = { code -> switchToFreeTier(code) },
                 )
             }
             live = session
@@ -291,7 +304,7 @@ class SkydiveForeground : Service() {
                 screenHeight = screen.height(),
                 profileProvider = { prefs.visionProfile },
                 gate = OnDemandVisionGate(prefs.visionMode),
-                sendFrame = { jpeg -> session.sendVideoFrame(jpeg) },
+                sendFrame = { jpeg -> live?.sendVideoFrame(jpeg) == true },
                 onStats = { count ->
                     main.post {
                         if (active === this@SkydiveForeground) {
@@ -344,6 +357,42 @@ class SkydiveForeground : Service() {
     internal fun setMicrophoneMuted(value: Boolean) {
         if (active !== this) return
         live?.setMicrophoneMuted(value)
+    }
+
+    /**
+     * Called on the WebRTC engine's connect worker when `POST /v1beta/interactions` is rejected with
+     * HTTP 400/403/429 (no paid-tier Live Interactions access on this key). Returns true when the host
+     * takes over: the rejected engine is discarded and ONE free-tier `gemini-4-live` BidiGenerateContent
+     * WebSocket session is started on the exact same warm capture, overlays, AX tree and tool executor.
+     */
+    private fun switchToFreeTier(httpCode: Int): Boolean {
+        if (freeTierFallbackUsed || active !== this@SkydiveForeground) return false
+        val prefs = settings ?: return false
+        val key = prefs.apiKey().orEmpty()
+        if (key.isBlank()) return false
+        freeTierFallbackUsed = true
+        main.post {
+            if (active !== this@SkydiveForeground) return@post
+            val exec = executor ?: return@post
+            val old = live
+            live = null
+            runCatching { old?.close() }
+            // Remember the free-tier model so the next session starts on the right engine directly.
+            prefs.model = GeminiLiveProtocol.MODEL_FREE_4_LIVE
+            val notice = "유료 WebRTC(HTTP $httpCode)가 막혀서 무료 티어 gemini-4-live(WebSocket)로 자동 전환했어요"
+            MainActivity.update(notice)
+            controls?.announce("무료 티어 gemini-4-live로 자동 전환했어요")
+            val bidi = GeminiBidiLiveSession(
+                context = applicationContext,
+                settings = prefs,
+                apiKey = key,
+                listener = sessionListener,
+                toolRunner = { call -> exec.execute(call) },
+            )
+            live = bidi
+            bidi.connect()
+        }
+        return true
     }
 
     internal fun setAxOverlayVisible(value: Boolean) {

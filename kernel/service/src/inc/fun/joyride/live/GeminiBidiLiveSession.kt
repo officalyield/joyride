@@ -1,0 +1,577 @@
+package inc.`fun`.joyride.live
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import inc.`fun`.joyride.skydive.SessionMicrophone
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * **Free-tier Gemini Live** session over the BidiGenerateContent WebSocket (`gemini-4-live`).
+ *
+ *  - `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`
+ *  - First frame: `{ setup: { model: "models/gemini-4-live", generationConfig: { responseModalities: ["AUDIO"],
+ *    speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } }, languageCode } },
+ *    systemInstruction, tools: [{ functionDeclarations }], inputAudioTranscription, outputAudioTranscription } }`
+ *  - Audio in: AudioRecord 16 kHz mono PCM16 (`VOICE_COMMUNICATION` + AcousticEchoCanceler when available)
+ *    → `realtimeInput.audio` (`audio/pcm;rate=16000`) in 40 ms chunks. Mute sends `audioStreamEnd`.
+ *  - Video in: the exact same On-Demand Burst Vision gate → gated JPEG frames as `realtimeInput.video` (`image/jpeg`).
+ *  - Audio out: AudioTrack 24 kHz mono PCM16 low-latency streaming ← `serverContent.modelTurn.parts[].inlineData`;
+ *    flushed immediately on `interrupted`.
+ *  - Tools: `toolCall.functionCalls[]` → the shared [GeminiLiveToolExecutor] (P0 cursor glide, 70 ms click,
+ *    ACTION_CLICK fallback, Smart AX settle, SafetyGate) → `toolResponse.functionResponses[]`.
+ *  - Transcripts: `serverContent.inputTranscription.text` / `serverContent.outputTranscription.text`,
+ *    `interrupted`, `turnComplete`.
+ *
+ * Reuses the shared [OnDemandScreenCapture] + [OnDemandVisionGate], overlays and [LiveEngine] contract.
+ */
+internal class GeminiBidiLiveSession(
+    private val context: Context,
+    private val settings: GeminiLiveSettings,
+    private val apiKey: String,
+    private val listener: GeminiLiveSession.Listener,
+    private val toolRunner: (ToolCallRequest) -> JSONObject,
+) : LiveEngine {
+
+    companion object {
+        private const val TAG = "Joyride"
+        const val INPUT_SAMPLE_RATE = 16_000
+        const val OUTPUT_SAMPLE_RATE = 24_000
+        /** 40 ms of 16 kHz mono PCM16 — one realtimeInput.audio frame. */
+        const val INPUT_CHUNK_BYTES = 1_280
+        private const val MAX_VIDEO_BYTES = 512 * 1024
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val INPUT_END_DELAY_MS = 1_200L
+
+        /** Shared HTTP/2 pooled client: TLS handshake is reused across sessions. */
+        private val http: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS) // long-lived WebSocket
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+    }
+
+    private class BidiConnectError(message: String) : Exception(message)
+
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "Gemini-Bidi") }.asCoroutineDispatcher()
+    private val scope = CoroutineScope(worker + SupervisorJob())
+    /** Blocking tool execution (confirmation dialogs) must not stall WebSocket callbacks. */
+    private val tools = Executors.newSingleThreadExecutor { Thread(it, "Gemini-bidi-tools") }
+
+    private val lock = Any()
+    private val finishGuard = AtomicBoolean(false)
+    private val cleanGuard = AtomicBoolean(false)
+
+    @Volatile private var closed = false
+    @Volatile private var closedByUser = false
+    @Volatile private var ready = false
+    @Volatile private var everConnected = false
+    @Volatile private var reconnecting = false
+    @Volatile private var micEnabled = false
+    @Volatile private var recording = false
+    @Volatile private var playing = false
+
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var setupDeferred: CompletableDeferred<Unit>? = null
+
+    private var recorder: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var micThread: Thread? = null
+
+    private var track: AudioTrack? = null
+    private var playbackThread: Thread? = null
+    private val audioQueue = ArrayDeque<ByteArray>()
+    private val audioLock = Object()
+
+    private val outputTranscript = StringBuilder()
+
+    private val inputEnd = Runnable { if (!closed) listener.onUserSpeechEnd() }
+
+    private val microphone = SessionMicrophone(
+        record = { enabled, applied ->
+            micEnabled = enabled
+            main.post {
+                if (closed) return@post
+                if (enabled && ready) startMicrophone() else if (!enabled) stopMicrophone(sendEnd = true)
+                applied()
+            }
+        },
+        status = { resId -> main.post { listener.onMicrophoneStatus(resId) } },
+    )
+
+    override val muted: Boolean get() = microphone.muted
+    override val isReady: Boolean get() = ready
+
+    override fun setMicrophoneMuted(value: Boolean) = microphone.mute(value)
+
+    // ---- Connect ------------------------------------------------------------------------
+
+    override fun connect() {
+        if (closed) return
+        scope.launch {
+            try {
+                val deferred = openSocket()
+                withTimeout(15_000) { deferred.await() }
+            } catch (e: TimeoutCancellationException) {
+                finish("Gemini 4 Live 연결 시간이 초과되었습니다. 다시 시도하세요.")
+            } catch (e: BidiConnectError) {
+                finish(e.message ?: "Gemini 4 Live 연결에 실패했습니다.")
+            } catch (e: Exception) {
+                finish("Gemini 4 Live 연결에 실패했습니다: " + (GeminiLiveProtocol.shortenServerMessage(e.message).ifBlank { e.javaClass.simpleName }))
+            }
+        }
+    }
+
+    /** Opens a BidiGenerateContent WebSocket and resolves when `setupComplete` arrives. */
+    private fun openSocket(): CompletableDeferred<Unit> {
+        val deferred = CompletableDeferred<Unit>()
+        setupDeferred = deferred
+        val request = Request.Builder()
+            .url(GeminiLiveProtocol.bidiWebSocketUrl(apiKey))
+            .build()
+        socket = http.newWebSocket(request, socketListener)
+        return deferred
+    }
+
+    private val socketListener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (closed || webSocket !== socket) {
+                runCatching { webSocket.close(1000, null) }
+                return
+            }
+            val setup = GeminiLiveProtocol.buildBidiSetup(
+                GeminiLiveProtocol.BidiSetupConfig(
+                    model = GeminiLiveProtocol.MODEL_FREE_4_LIVE,
+                    voiceName = settings.voice,
+                    languageCode = settings.languageCode,
+                    systemInstruction = GeminiLiveSystemPrompt.forUser(settings.customPrompt),
+                    toolDeclarations = GeminiLiveTools.declarations(),
+                ),
+            )
+            val sent = webSocket.send(setup.toString())
+            Log.i(TAG, "Bidi WebSocket open · setup sent=$sent · model=models/gemini-4-live")
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (webSocket !== socket) return
+            handleServerMessage(text)
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (webSocket !== socket) return
+            handleServerMessage(bytes.utf8())
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            runCatching { webSocket.close(1000, null) }
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (closed || closedByUser || webSocket !== socket) return
+            val detail = GeminiLiveProtocol.parseGoogleError(reason) ?: GeminiLiveProtocol.shortenServerMessage(reason)
+            if (!everConnected) {
+                val message = if (code in 1000..1999) {
+                    "Gemini 4 Live WebSocket 연결이 거부되었습니다 (code $code)" +
+                        if (detail.isNotEmpty()) ": $detail" else ""
+                } else {
+                    GeminiLiveProtocol.httpErrorFor(code, settings.model, detail)
+                }
+                setupDeferred?.completeExceptionally(BidiConnectError(message))
+            } else {
+                scheduleReconnect(detail.ifBlank { "연결이 종료되었습니다 (code $code)" })
+            }
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (closed || closedByUser || webSocket !== socket) return
+            val code = response?.code
+            val body = runCatching { response?.body?.string() }.getOrNull()
+            val server = GeminiLiveProtocol.parseGoogleError(body)
+            val reason = when {
+                code != null -> GeminiLiveProtocol.httpErrorFor(code, settings.model, server.orEmpty())
+                else -> server ?: GeminiLiveProtocol.shortenServerMessage(t.message).ifBlank { t.javaClass.simpleName }
+            }
+            Log.w(TAG, "Bidi WebSocket failure: " + reason.take(160))
+            if (!everConnected) {
+                setupDeferred?.completeExceptionally(BidiConnectError(reason))
+            } else {
+                scheduleReconnect(reason)
+            }
+        }
+    }
+
+    private fun handleServerMessage(raw: String) {
+        if (closed) return
+        for (event in GeminiLiveProtocol.parseBidiServerMessage(raw)) {
+            when (event) {
+                GeminiLiveProtocol.BidiEvent.SetupComplete -> onSetupComplete()
+                is GeminiLiveProtocol.BidiEvent.AudioOutput -> enqueueAudio(event.pcm)
+                is GeminiLiveProtocol.BidiEvent.InputTranscription -> {
+                    listener.onUserSpeechActivity()
+                    main.removeCallbacks(inputEnd)
+                    main.postDelayed(inputEnd, INPUT_END_DELAY_MS)
+                }
+                is GeminiLiveProtocol.BidiEvent.OutputTranscription -> {
+                    val text = synchronized(lock) {
+                        outputTranscript.append(event.text)
+                        outputTranscript.toString()
+                    }.trim()
+                    if (text.isNotEmpty()) listener.onTranscript("model", text, false)
+                }
+                GeminiLiveProtocol.BidiEvent.Interrupted -> {
+                    flushAudioPlayback()
+                    val pending = synchronized(lock) { outputTranscript.toString().trim().also { outputTranscript.clear() } }
+                    if (pending.isNotEmpty()) listener.onTranscript("model", pending, true)
+                    listener.onInterrupted()
+                    // User barged in → speech-onset frame for the On-Demand vision gate.
+                    listener.onUserSpeechActivity()
+                }
+                GeminiLiveProtocol.BidiEvent.TurnComplete -> {
+                    val text = synchronized(lock) { outputTranscript.toString().trim().also { outputTranscript.clear() } }
+                    if (text.isNotEmpty()) listener.onTranscript("model", text, true)
+                    main.removeCallbacks(inputEnd)
+                    listener.onUserSpeechEnd()
+                    listener.onTurnIdle()
+                }
+                is GeminiLiveProtocol.BidiEvent.ToolCall -> runToolCalls(event.calls)
+                is GeminiLiveProtocol.BidiEvent.ToolCallCancellation -> Unit
+                is GeminiLiveProtocol.BidiEvent.GoAway -> main.post {
+                    if (!closed) listener.onStatus("Gemini 4 Live 세션 시간이 곧 끝납니다. 이어서 다시 연결합니다.")
+                }
+                is GeminiLiveProtocol.BidiEvent.ServerError -> {
+                    val message = GeminiLiveProtocol.serverErrorFor(event.code, event.message)
+                    val quota = event.code.lowercase().let {
+                        it.contains("rate_limit") || it.contains("quota") || it.contains("too_many") ||
+                            it.contains("resource_exhausted") || it.contains("429")
+                    }
+                    if (quota) {
+                        if (!everConnected) setupDeferred?.completeExceptionally(BidiConnectError(message))
+                        finish(message)
+                    } else main.post { if (!closed) listener.onStatus(message) }
+                }
+            }
+        }
+    }
+
+    private fun onSetupComplete() {
+        val first = !everConnected
+        everConnected = true
+        ready = true
+        val resumed = reconnecting
+        reconnecting = false
+        Log.i(TAG, "Bidi setup complete (first=$first, resumed=$resumed)")
+        setupDeferred?.complete(Unit)
+        main.post {
+            if (closed) return@post
+            if (resumed) {
+                listener.onReconnected()
+            } else {
+                microphone.connect()
+                startPlayback()
+                listener.onConnected(true)
+            }
+        }
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (closed || closedByUser || reconnecting) return
+        reconnecting = true
+        ready = false
+        Log.w(TAG, "Bidi reconnect scheduled: " + reason.take(120))
+        main.post { if (!closed) listener.onStatus("연결이 끊겨 재연결 중…") }
+        scope.launch {
+            var lastError: String? = null
+            for (attempt in 1..MAX_RECONNECT_ATTEMPTS) {
+                if (closed || closedByUser) return@launch
+                delay((300L shl (attempt - 1)).coerceAtMost(2_400L))
+                try {
+                    runCatching { socket?.cancel() }
+                    val deferred = openSocket()
+                    withTimeout(12_000) { deferred.await() }
+                    return@launch // onSetupComplete clears `reconnecting` and calls listener.onReconnected()
+                } catch (e: Exception) {
+                    lastError = e.message ?: e.javaClass.simpleName
+                    Log.w(TAG, "Bidi reconnect attempt $attempt failed: " + e.javaClass.simpleName)
+                }
+            }
+            if (!closed && !closedByUser) {
+                reconnecting = false
+                finish("세션 재연결에 실패했습니다. 다시 시도하세요." + (lastError?.let { " ($it)" } ?: ""))
+            }
+        }
+    }
+
+    // ---- Tools --------------------------------------------------------------------------
+
+    private fun runToolCalls(calls: List<GeminiLiveProtocol.BidiFunctionCall>) {
+        for (call in calls) listener.onFunctionCallQueued()
+        tools.execute {
+            val responses = ArrayList<GeminiLiveProtocol.BidiFunctionResponse>()
+            try {
+                for (call in calls) {
+                    if (closed) return@execute
+                    val request = ToolCallRequest(call.id, call.name, call.args)
+                    val result: JSONObject = try {
+                        toolRunner(request)
+                    } catch (e: Exception) {
+                        JSONObject().put("ok", false).put("error", "exception").put("message", e.message ?: "tool failed")
+                    }
+                    responses.add(GeminiLiveProtocol.BidiFunctionResponse(call.id, call.name, result))
+                }
+                if (!closed && responses.isNotEmpty()) {
+                    sendRealtime { GeminiLiveProtocol.buildBidiToolResponses(responses) }
+                }
+            } finally {
+                if (!closed) for (i in calls.indices) listener.onFunctionCallCompleted()
+            }
+        }
+    }
+
+    // ---- Input: microphone → realtimeInput.audio ----------------------------------------
+
+    private fun startMicrophone() {
+        if (recording || closed || !ready) return
+        try {
+            val min = AudioRecord.getMinBufferSize(
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val bufferSize = maxOf(min, INPUT_CHUNK_BYTES * 4)
+            @Suppress("MissingPermission")
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { record.release() }
+                return
+            }
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true }
+            }
+            recorder = record
+            recording = true
+            record.startRecording()
+            val reader = record
+            micThread = Thread({
+                val chunk = ByteArray(INPUT_CHUNK_BYTES)
+                while (recording && !closed) {
+                    val read = runCatching { reader.read(chunk, 0, chunk.size) }.getOrDefault(-1)
+                    if (read < 0) break
+                    if (read == 0 || !micEnabled || !ready) continue
+                    val pcm = if (read == chunk.size) chunk.copyOf() else chunk.copyOf(read)
+                    sendRealtime { GeminiLiveProtocol.buildBidiRealtimeAudio(pcm) }
+                }
+            }, "Gemini-bidi-mic").apply { start() }
+            Log.i(TAG, "Bidi mic capture started (16 kHz PCM16, AEC=${echoCanceler != null})")
+        } catch (e: Exception) {
+            Log.w(TAG, "Bidi mic capture unavailable: " + e.javaClass.simpleName)
+            recording = false
+            runCatching { recorder?.release() }
+            recorder = null
+        }
+    }
+
+    private fun stopMicrophone(sendEnd: Boolean) {
+        val wasRecording = recording
+        recording = false
+        if (!wasRecording) return
+        runCatching { recorder?.stop() }
+        runCatching { micThread?.join(300L) }
+        micThread = null
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching { recorder?.release() }
+        recorder = null
+        if (sendEnd && ready && !closed) sendRealtime { GeminiLiveProtocol.buildBidiAudioStreamEnd() }
+    }
+
+    // ---- Output: server audio → low-latency AudioTrack ----------------------------------
+
+    private fun ensureAudioTrack(): AudioTrack? {
+        track?.let { return it }
+        return try {
+            val min = AudioTrack.getMinBufferSize(
+                OUTPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val bufferSize = maxOf(min, OUTPUT_SAMPLE_RATE * 2 * 250 / 1000) // 250 ms
+            val created = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(OUTPUT_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+            track = created
+            runCatching { created.play() }
+            created
+        } catch (e: Exception) {
+            Log.w(TAG, "Bidi audio playback unavailable: " + e.javaClass.simpleName)
+            null
+        }
+    }
+
+    private fun startPlayback() {
+        if (playing) return
+        val output = ensureAudioTrack() ?: return
+        playing = true
+        playbackThread = Thread({
+            while (playing && !closed) {
+                val chunk: ByteArray? = synchronized(audioLock) {
+                    if (audioQueue.isEmpty()) {
+                        runCatching { audioLock.wait(100L) }
+                        null
+                    } else {
+                        audioQueue.removeFirst()
+                    }
+                }
+                if (chunk != null) {
+                    runCatching { output.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING) }
+                }
+            }
+        }, "Gemini-bidi-playback").apply { start() }
+    }
+
+    private fun enqueueAudio(pcm: ByteArray) {
+        if (closed || pcm.isEmpty()) return
+        synchronized(audioLock) {
+            if (audioQueue.size >= 600) return // ~24 s safety cap
+            audioQueue.addLast(pcm)
+            audioLock.notifyAll()
+        }
+    }
+
+    /** `interrupted`: drop the queued playback immediately so barge-in is instant. */
+    private fun flushAudioPlayback() {
+        synchronized(audioLock) {
+            audioQueue.clear()
+            val output = track
+            if (output != null) {
+                runCatching { output.pause() }
+                runCatching { output.flush() }
+                runCatching { output.play() }
+            }
+            audioLock.notifyAll()
+        }
+    }
+
+    private fun stopPlayback() {
+        playing = false
+        synchronized(audioLock) {
+            audioQueue.clear()
+            audioLock.notifyAll()
+        }
+        runCatching { playbackThread?.join(500L) }
+        playbackThread = null
+        runCatching { track?.stop() }
+        runCatching { track?.release() }
+        track = null
+    }
+
+    // ---- LiveEngine ---------------------------------------------------------------------
+
+    private fun sendRealtime(build: () -> JSONObject): Boolean {
+        val ws = socket ?: return false
+        if (closed) return false
+        return runCatching { ws.send(build().toString()) }.getOrDefault(false)
+    }
+
+    /** Gated JPEG frame from the shared On-Demand Burst Vision gate → `realtimeInput.video`. */
+    override fun sendVideoFrame(jpeg: ByteArray): Boolean {
+        if (!ready || closed || jpeg.isEmpty() || jpeg.size > MAX_VIDEO_BYTES) return false
+        return sendRealtime { GeminiLiveProtocol.buildBidiRealtimeVideo(jpeg) }
+    }
+
+    override fun sendInputText(text: String): Boolean {
+        if (!ready || closed) return false
+        return sendRealtime { GeminiLiveProtocol.buildBidiClientContentText(text) }
+    }
+
+    // ---- Lifecycle ----------------------------------------------------------------------
+
+    private fun finish(reason: String) {
+        if (closedByUser) return
+        if (!finishGuard.compareAndSet(false, true)) return
+        closed = true
+        ready = false
+        main.post { listener.onClosed(reason) }
+        scope.launch { cleanup() }
+    }
+
+    private fun cleanup() {
+        if (!cleanGuard.compareAndSet(false, true)) return
+        main.removeCallbacks(inputEnd)
+        runCatching { socket?.close(1000, "bye") }
+        socket = null
+        setupDeferred = null
+        stopMicrophone(sendEnd = false)
+        stopPlayback()
+        tools.shutdownNow()
+        worker.close()
+    }
+
+    override fun close() {
+        if (closed) {
+            closedByUser = true
+            return
+        }
+        closedByUser = true
+        closed = true
+        ready = false
+        runCatching { socket?.close(1000, "bye") }
+        main.postDelayed({ scope.launch { cleanup() } }, 120L)
+    }
+}

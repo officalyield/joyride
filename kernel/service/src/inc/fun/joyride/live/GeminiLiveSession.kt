@@ -62,6 +62,12 @@ internal class GeminiLiveSession(
     private val apiKey: String,
     private val listener: Listener,
     private val toolRunner: (ToolCallRequest) -> JSONObject,
+    /**
+     * Called from the connect worker when the initial POST /v1beta/interactions is rejected with
+     * HTTP 400/403/429 (no paid-tier Live Interactions access). Return true when the host takes over
+     * (e.g. switches to the free-tier gemini-4-live WebSocket session) so this engine closes quietly.
+     */
+    private val onPaidTierFailure: ((httpCode: Int) -> Boolean)? = null,
 ) : LiveEngine {
 
     interface Listener {
@@ -103,7 +109,7 @@ internal class GeminiLiveSession(
         }
     }
 
-    private class HttpStatus(val code: Int) : Exception("HTTP $code")
+    private class HttpStatus(val code: Int, val serverMessage: String = "") : Exception("HTTP $code")
 
     private class Description : SdpObserver {
         private val result = CompletableDeferred<SessionDescription?>()
@@ -215,7 +221,18 @@ internal class GeminiLiveSession(
                 Log.i(TAG, "Live interaction created: " + id.take(12))
                 connectWebRtc(id, firstTime = true)
             } catch (e: HttpStatus) {
-                finish(GeminiLiveProtocol.httpErrorFor(e.code, settings.model))
+                // Free-tier keys are rejected by paid Live Interactions (HTTP 400/403/429): let the host
+                // transparently switch to the free-tier gemini-4-live BidiGenerateContent WebSocket once.
+                if (GeminiLiveProtocol.shouldFallbackToFreeTier(e.code) && !everConnected && !closedByUser &&
+                    onPaidTierFailure?.invoke(e.code) == true
+                ) {
+                    finishGuard.set(true)
+                    closed = true
+                    ready = false
+                    scope.launch { cleanup() }
+                    return@launch
+                }
+                finish(GeminiLiveProtocol.httpErrorFor(e.code, settings.model, e.serverMessage))
             } catch (e: TimeoutCancellationException) {
                 finish("Gemini Live 연결 시간이 초과되었습니다. 다시 시도하세요.")
             } catch (e: Exception) {
@@ -240,7 +257,9 @@ internal class GeminiLiveSession(
             .build()
         http.newCall(request).execute().use { response ->
             val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw HttpStatus(response.code)
+            if (!response.isSuccessful) {
+                throw HttpStatus(response.code, GeminiLiveProtocol.parseGoogleError(text).orEmpty())
+            }
             return runCatching { JSONObject(text) }.getOrElse { JSONObject() }
         }
     }
@@ -550,7 +569,7 @@ internal class GeminiLiveSession(
                 reconnecting = false
                 finish(
                     when (lastError) {
-                        is HttpStatus -> GeminiLiveProtocol.httpErrorFor(lastError.code, settings.model)
+                        is HttpStatus -> GeminiLiveProtocol.httpErrorFor(lastError.code, settings.model, lastError.serverMessage)
                         is TimeoutCancellationException -> "재연결 시간이 초과되었습니다. 다시 시도하세요."
                         else -> "세션 재연결에 실패했습니다. 다시 시도하세요."
                     },
